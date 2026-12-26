@@ -88,8 +88,15 @@ $('#close').onclick = () => { stop(); $('#player').hidden = true; };
 
 async function adminView() {
   try {
-    const [list, users] = await Promise.all([api('/admin/channels'), api('/admin/users')]);
-    $('#admin').innerHTML = `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
+    const [list, users, iptv] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats')]);
+    const last = iptv.last;
+    const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
+      <small>Chaînes autorisées : ${iptv.authorized.length}<br>Importées : ${iptv.imported}<br>Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
+      ${last ? `Nouvelles : ${last.added}<br>Doublons : ${last.duplicates}<br>Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
+      ${last?.errors.length ? '<br>Erreurs : ' + esc(last.errors.join(', ')) : ''}
+      ${iptv.authorized.length ? '' : '<br>Ajoutez IPTV_AUTORISEES sur Render pour importer des chaînes.'}</small>
+      <div class="row"><button data-sync="1">Synchroniser IPTV</button></div></div>`;
+    $('#admin').innerHTML = panel + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
       <div class="card row"><strong>${esc(c.name)}</strong><small>${c.active ? 'Active' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
       <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer']].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
@@ -99,7 +106,8 @@ async function adminView() {
 async function refresh() { channels = await api('/channels'); ui(); }
 async function adminAction(d) {
   const list = $('#admin').list || [];
-  if ('edit' in d) {
+  if (d.sync) await api('/admin/iptv/sync', 'POST');
+  else if ('edit' in d) {
     const c = list.find(x => x.id === d.edit) || {}, body = {};
     for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (https)'],['logo','Lien du logo (https, facultatif)']]) {
       const v = prompt(label, c[k] || '');
