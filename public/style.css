@@ -42,3 +42,47 @@ body::before{content:"";position:fixed;inset:-20%;z-index:-1;pointer-events:none
 @keyframes scroll{to{transform:translateX(-50%)}}
 @keyframes drift{to{transform:translate(8%,-8%) scale(1.15)}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* Design 2 : plus compact et plus soigné sur téléphone */
+header{padding:10px 14px}h1{white-space:nowrap;font-size:1.15rem}header button{padding:7px 11px;font-size:.85rem;border-radius:99px}
+.hero{display:grid;grid-template-columns:auto 1fr;gap:0 14px;align-items:center;margin:12px 14px;padding:16px 14px 0;text-align:left;border-radius:22px;border:1px solid var(--line);background:linear-gradient(130deg,#4c1d95,#1b1035 60%,#3a2a0d)}
+.hero .globe{width:76px;height:76px}.hero p{font-size:1.25rem;margin:0}.hero .ticker{grid-column:1/-1;margin-top:12px;border-bottom:0;font-size:.8rem}
+@media (min-width:1128px){.hero{margin:14px auto}}
+nav{position:sticky;top:58px;z-index:4;background:var(--bg);padding:10px 0;scrollbar-width:none}
+#grid{grid-template-columns:repeat(auto-fill,minmax(148px,1fr))}
+.card strong{font-size:.95rem;line-height:1.35}.card small{font-size:.75rem}
+.card .logo{height:auto;aspect-ratio:4/3}.logo img{padding:18px;background:linear-gradient(145deg,#fff,#e9e4ff)}
+.card .row{margin-top:auto;flex-wrap:nowrap}[data-play]{font-weight:600}[data-play]::before{content:"▶ "}
+#admin>.card{margin-bottom:12px}#admin .row{flex-wrap:wrap}#admin>.card>input,#admin>.card>button{width:100%}
+
+/* Design 3 : animations */
+html{scroll-behavior:smooth}#tabs{scroll-margin-top:60px}
+:lang(fr) .cta .en,:lang(en) .cta .fr{display:none}
+.hero{position:relative;background-size:220% 220%;background-image:linear-gradient(120deg,#4c1d95,#15092e,#7e22ce,#4a3208,#4c1d95);animation:aurora 12s ease infinite;box-shadow:0 14px 40px #7c3aed55;border-color:#f0c96b66}
+.hero p{background:linear-gradient(90deg,#fff,var(--gold),#d8b4fe,#fff) 0/250%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 6s linear infinite}
+.cta{grid-column:1/-1;margin-top:14px;padding:13px;border-radius:99px;text-align:center;font-weight:800;text-decoration:none;color:#1a0f05;background:linear-gradient(100deg,#f0c96b,#fff3cf,#f0c96b) 0/200%;animation:shine 3s linear infinite,glow 2s ease-in-out infinite}
+.card{position:relative;overflow:hidden}
+.card::after{content:"";position:absolute;top:0;bottom:0;width:40%;left:-60%;transform:skewX(-20deg);background:linear-gradient(90deg,transparent,#ffffff22,transparent);animation:sweep 5s ease-in-out infinite;pointer-events:none}
+.card:nth-child(2n){animation-delay:.1s}.card:nth-child(2n)::after{animation-delay:1.2s}
+.card:active{transform:scale(.97);border-color:var(--gold)}
+@supports (animation-timeline:view()){.card{animation:in linear both;animation-timeline:view();animation-range:entry 0% entry 60%}}
+button.on{animation:glow 2.4s ease-in-out infinite}
+@keyframes aurora{50%{background-position:100% 100%}}
+@keyframes glow{50%{box-shadow:0 0 24px #f0c96b99}}
+@keyframes sweep{0%,60%{left:-60%}100%{left:130%}}
+
+/* Design 4 : planète, bannière et carrousel horizontal */
+body:has(#admin:not([hidden])) .hero{display:none}
+.hero{display:flex;flex-direction:column;text-align:center;padding-top:20px}.hero p{font-size:1.55rem;margin:8px 0 0}.hero .ticker{align-self:stretch}.cta{align-self:stretch;display:block}
+.orb{position:relative;width:210px;height:170px;display:grid;place-items:center;perspective:600px}
+.planet{width:120px;height:120px;border-radius:50%;background:radial-gradient(ellipse 22px 14px at 30px 38px,#34d399cc 98%,transparent),radial-gradient(ellipse 14px 24px at 78px 74px,#34d399b0 98%,transparent),radial-gradient(ellipse 26px 11px at 104px 28px,#f0c96bcc 98%,transparent),linear-gradient(#2563eb,#312e81);background-size:130px 120px;box-shadow:inset -22px -14px 34px #000c,inset 8px 6px 18px #ffffff66,0 0 30px #60a5fa99,0 0 70px #7c3aed88;animation:turn 7s linear infinite}
+.ring{position:absolute;width:200px;height:200px;border-radius:50%;border:1.5px solid #f0c96b99;transform:rotateX(74deg) rotateY(-14deg);transform-style:preserve-3d}
+.ring b{position:absolute;inset:0;animation:orbit 4s linear infinite}
+.ring b::after{content:"";position:absolute;top:-7px;left:93px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 0 14px 5px var(--gold)}
+.r2{width:170px;height:170px;border-color:#c084fc99;transform:rotateX(70deg) rotateY(38deg)}.r2 b{animation-duration:6s;animation-direction:reverse}
+@keyframes turn{to{background-position:130px 0}}
+@keyframes orbit{to{transform:rotate(360deg)}}
+.filters{display:grid;grid-template-columns:1fr 1fr 1fr}.filters #q{grid-column:1/-1;border-radius:99px}.filters select{min-width:0;padding:8px;font-size:.8rem}
+#grid:not([hidden]){display:flex;gap:14px;overflow-x:auto;scroll-snap-type:x mandatory;padding:10px 4px 22px;scrollbar-width:thin;scrollbar-color:var(--violet) transparent}
+#grid .card{flex:0 0 min(74vw,270px);scroll-snap-align:center;border-radius:24px;animation:in .5s both}
+#grid .card .logo{aspect-ratio:16/10}#grid .card strong{font-size:1.1rem}#grid>p{margin:auto}
