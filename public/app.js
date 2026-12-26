@@ -102,9 +102,13 @@ async function adminView() {
       <input id="plFile" type="file" accept=".m3u,.m3u8"><button data-import="1">Importer</button>
       <small>Les chaînes restent cachées jusqu’à leur publication.</small>
       ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
-    $('#admin').innerHTML = panel + importer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
-      <div class="card row"><strong>${esc(c.name)}</strong><small>${c.active ? 'Active' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
-      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer']].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+    const explorer = `<div class="card"><strong>Catalogue IPTV-org (consultation)</strong>
+      <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
+    const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.proof ? (c.url ? 'Importée, en attente de validation' : 'En attente de validation, sans lien')
+      : c.status === 'ok' ? 'Autorisation vérifiée, flux vérifié' : 'Autorisation vérifiée';
+    $('#admin').innerHTML = panel + importer + explorer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
+      <div class="card row"><strong>${esc(c.name)}</strong><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
+      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
     $('#admin').list = list;
   } catch (e) { $('#admin').textContent = e.message; }
@@ -122,6 +126,14 @@ async function adminAction(d) {
     }
     await api('/admin/channels' + (c.id ? '/' + c.id : ''), c.id ? 'PUT' : 'POST', body);
   } else if (d.check) await api(`/admin/channels/${d.check}/check`, 'POST');
+  else if (d.refuse || d.reopen) await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
+  else if (d.catalogue) {
+    $('#catList').textContent = 'Chargement…';
+    const r = await api('/admin/catalogue?q=' + encodeURIComponent($('#catQ').value));
+    $('#catList').innerHTML = `<small>${r.found} résultat(s) sur ${r.total}, 50 affichés au maximum</small>` +
+      r.items.map(e => `<div class="row">${esc(e.name)} <button data-retain="${esc(e.tvgId)}">Retenir</button></div>`).join('');
+    return;
+  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Ajoutée en attente de validation.'); }
   else if (d.toggle) {
     const c = list.find(x => x.id === d.toggle), body = { active: !c.active };
     if (body.active && c.source === 'm3u' && !c.proof) {
