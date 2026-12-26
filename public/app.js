@@ -1,8 +1,8 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const T = {
-  fr: { all:'Toutes', fav:'Favoris', hist:'Historique', pop:'Populaires', recent:'Récentes', admin:'Admin', search:'Nom, pays, catégorie', continent:'Continent', country:'Pays', category:'Catégorie', login:'Connexion', register:'Inscription', logout:'Déconnexion', close:'Fermer', retry:'Réessayer', watch:'Regarder', empty:'Aucune chaîne ici pour le moment.', loading:'Chargement…', down:'Chaîne temporairement indisponible.', again:'Reconnexion…', unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible' },
-  en: { all:'All', fav:'Favourites', hist:'History', pop:'Popular', recent:'Recent', admin:'Admin', search:'Name, country, category', continent:'Continent', country:'Country', category:'Category', login:'Log in', register:'Sign up', logout:'Log out', close:'Close', retry:'Retry', watch:'Watch', empty:'No channels here yet.', loading:'Loading…', down:'Channel temporarily unavailable.', again:'Reconnecting…', unknown:'Not checked', ok:'Checked', bad:'Unavailable' }
+  fr: { all:'Toutes', fav:'Favoris', hist:'Historique', pop:'Populaires', recent:'Récentes', admin:'Admin', search:'Nom de la chaîne', continent:'Continent', country:'Pays', category:'Catégorie', login:'Connexion', register:'Inscription', logout:'Déconnexion', close:'Fermer', retry:'Réessayer', watch:'Regarder', empty:'Aucune chaîne ici pour le moment.', loading:'Chargement…', down:'Chaîne temporairement indisponible.', again:'Reconnexion…', unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible' },
+  en: { all:'All', fav:'Favourites', hist:'History', pop:'Popular', recent:'Recent', admin:'Admin', search:'Channel name', continent:'Continent', country:'Country', category:'Category', login:'Log in', register:'Sign up', logout:'Log out', close:'Close', retry:'Retry', watch:'Watch', empty:'No channels here yet.', loading:'Loading…', down:'Channel temporarily unavailable.', again:'Reconnecting…', unknown:'Not checked', ok:'Checked', bad:'Unavailable' }
 };
 const CONT = ['Afrique','Europe','Amérique','Asie','Moyen-Orient','Océanie'];
 const CATS = ['Actualités','Sports','Films et divertissement','Musique','Documentaires','Enfants','Culture','Religion'];
@@ -27,6 +27,7 @@ const options = (el, label, values) => {
   const old = el.value;
   el.innerHTML = `<option value="">${label}</option>` + values.map(v => `<option>${esc(v)}</option>`).join('');
   el.value = old;
+  showPick(el);
 };
 function ui() {
   document.documentElement.lang = lang;
@@ -53,11 +54,12 @@ function render() {
   if (tab === 'fav') list = list.filter(c => favorites.includes(c.id));
   if (tab === 'hist') list = history.map(id => channels.find(c => c.id === id)).filter(Boolean);
   const q = $('#q').value.toLowerCase();
-  list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
+  if (q) list.sort((a, b) => a.name.localeCompare(b.name));
+  list = list.filter(c => startsWithQ(c.name, q) &&
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
   const card = c => `<article class="card">
     <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
-    <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
+    <label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
   </article>`;
   const row = (title, items) => `<section class="shelf"><h2>${title}</h2><div class="rail">${items.map(card).join('')}</div></section>`;
@@ -128,7 +130,7 @@ async function adminView() {
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
-    $('#admin').innerHTML = panel + importer + explorer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
+    $('#admin').innerHTML = panel + importer + explorer + `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom"><div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label><div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div><button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
       <div class="card row"><strong>${esc(c.name)}</strong><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
       <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
@@ -137,6 +139,7 @@ async function adminView() {
 }
 async function refresh() { channels = await api('/channels'); ui(); }
 async function adminAction(d) {
+  if (d.bulk) { await bulk(d.bulk); return refresh(); }
   const list = $('#admin').list || [];
   if (d.sync) await api('/admin/iptv/sync', 'POST');
   else if ('edit' in d) {
@@ -238,6 +241,65 @@ function showPlayer() {
 // Fenêtre de lecture : seulement le lecteur
 const watchId = new URLSearchParams(location.search).get('watch');
 if (watchId) $('#close').addEventListener('click', () => { window.close(); setTimeout(() => location.replace(location.pathname), 300); });
+// Sélection multiple dans l'administration
+$('#admin').addEventListener('change', e => {
+  if (e.target.id === 'pickAll') document.querySelectorAll('.pick').forEach(x => { x.checked = e.target.checked && !x.closest('.card').hidden; });
+  $('#picked').textContent = document.querySelectorAll('.pick:checked').length;
+});
+async function bulk(action) {
+  const list = $('#admin').list || [];
+  const chosen = [...document.querySelectorAll('.pick:checked')].map(x => list.find(c => c.id === x.value)).filter(Boolean);
+  if (!chosen.length) return alert('Cochez au moins une chaîne.');
+  if (action === 'del' && !confirm(`Supprimer ${chosen.length} chaîne(s) ?`)) return;
+  let done = 0, skipped = 0;
+  for (const c of chosen) {
+    // L'activation groupée ne concerne que les chaînes importées dont la preuve des droits est enregistrée
+    if (action === 'on' && c.source && !c.proof) { skipped++; continue; }
+    try {
+      if (action === 'del') await api('/admin/channels/' + c.id, 'DELETE');
+      else if (action === 'check') await api(`/admin/channels/${c.id}/check`, 'POST');
+      else await api('/admin/channels/' + c.id, 'PUT', { active: action === 'on' });
+      done++;
+    } catch { skipped++; }
+  }
+  alert(`Traitées : ${done}. Ignorées : ${skipped}${skipped && action === 'on' ? ' (chaîne importée sans preuve des droits, ou erreur)' : ''}.`);
+}
+// Recherche par début de nom, sans tenir compte des accents ni des majuscules
+function startsWithQ(name, q) {
+  const plain = x => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  return plain(name).startsWith(plain(q.trim()));
+}
+$('#admin').addEventListener('input', e => {
+  if (e.target.id !== 'adminQ') return;
+  document.querySelectorAll('.pick').forEach(x => {
+    const c = $('#admin').list.find(y => y.id === x.value), card = x.closest('.card');
+    card.hidden = !startsWithQ(c.name, e.target.value);
+    if (card.hidden) x.checked = false;
+  });
+  $('#picked').textContent = document.querySelectorAll('.pick:checked').length;
+});
+// Panneaux de choix à la place des listes Android
+function showPick(el) {
+  let b = el.previousElementSibling;
+  if (!b?.classList.contains('pickbtn')) {
+    el.insertAdjacentHTML('beforebegin', '<button type="button" class="pickbtn"></button>');
+    b = el.previousElementSibling; el.hidden = true;
+    b.onclick = () => openSheet(el);
+  }
+  b.textContent = el.options[el.selectedIndex].text + ' ▾';
+  b.classList.toggle('on', el.value !== '');
+}
+document.body.insertAdjacentHTML('beforeend', '<dialog id="sheet"></dialog>');
+function openSheet(el) {
+  const sheet = $('#sheet');
+  sheet.innerHTML = [...el.options].map((o, i) => `<button type="button" class="${i === el.selectedIndex ? 'on' : ''}" data-i="${i}">${i ? esc(o.text) : (lang === 'fr' ? 'Tout afficher' : 'Show all')}</button>`).join('');
+  sheet.onclick = e => {
+    const b = e.target.closest('[data-i]');
+    if (b) { el.selectedIndex = b.dataset.i; showPick(el); render(); }
+    if (b || e.target === sheet) sheet.close();
+  };
+  sheet.showModal();
+}
 $('#q').oninput = render;
 ['continent','country','category'].forEach(k => $('#' + k).onchange = render);
 (async () => {

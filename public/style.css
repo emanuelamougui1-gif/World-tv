@@ -104,3 +104,12 @@ body{padding-bottom:110px;background:radial-gradient(90% 40% at 50% 0,#1b2a6b,tr
 #grid .rail .card{flex:0 0 min(58vw,220px);scroll-snap-align:start;border-radius:18px}
 #grid .rail .card strong{font-size:.95rem}
 [data-play]{background:linear-gradient(120deg,#4f7cff,#ff5c8a)}
+.pick,#pickAll{width:20px;height:20px;vertical-align:middle;margin-right:6px;accent-color:var(--violet)}
+#adminQ{width:100%;margin-bottom:10px}
+/* Panneaux de choix */
+.filters .pickbtn{border-radius:99px;font-size:.8rem;padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sheet{width:100%;max-width:520px;max-height:65vh;margin:auto auto 0;padding:18px 14px calc(18px + env(safe-area-inset-bottom));border:0;border-top:2px solid var(--violet);border-radius:28px 28px 0 0;overflow-y:auto}
+#sheet[open]{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-content:start}
+#sheet button{padding:14px 8px;border-radius:16px}#sheet button:first-child{grid-column:1/-1}
+#sheet button.on,.filters .pickbtn.on{background:linear-gradient(120deg,#4f7cff,#ff5c8a);border-color:transparent}
+#net{bottom:76px}body{padding-bottom:125px}
