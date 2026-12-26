@@ -59,7 +59,7 @@ function render() {
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
   const card = c => `<article class="card">
     <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
-    <label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
+    <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
   </article>`;
   const row = (title, items) => `<section class="shelf"><h2>${title}</h2><div class="rail">${items.map(card).join('')}</div></section>`;
@@ -131,7 +131,7 @@ async function adminView() {
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
     $('#admin').innerHTML = panel + importer + explorer + `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom"><div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label><div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div><button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
-      <div class="card row"><strong>${esc(c.name)}</strong><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
+      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
       <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
     $('#admin').list = list;

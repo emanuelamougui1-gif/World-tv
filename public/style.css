@@ -113,3 +113,4 @@ body{padding-bottom:110px;background:radial-gradient(90% 40% at 50% 0,#1b2a6b,tr
 #sheet button{padding:14px 8px;border-radius:16px}#sheet button:first-child{grid-column:1/-1}
 #sheet button.on,.filters .pickbtn.on{background:linear-gradient(120deg,#4f7cff,#ff5c8a);border-color:transparent}
 #net{bottom:76px}body{padding-bottom:125px}
+#net{bottom:84px!important;z-index:9}
