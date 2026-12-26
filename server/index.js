@@ -45,13 +45,27 @@ app.post('/api/channels/:id/view', wrap(async (req, res) => {
   res.sendStatus(204);
 }));
 
-// Vérification des flux
+// Vérification des flux : la playlist ET un premier segment vidéo doivent répondre
+const get = url => fetch(url, { signal: AbortSignal.timeout(10000), headers: { Origin: 'https://example.com' } });
 async function check(c) {
+  c.status = 'down';
   try {
-    const r = await fetch(c.url, { signal: AbortSignal.timeout(8000), headers: { Origin: 'https://example.com' } });
-    const ok = r.ok && r.headers.get('access-control-allow-origin') && (await r.text()).startsWith('#EXTM3U');
-    c.status = ok ? 'ok' : 'down';
-  } catch { c.status = 'down'; }
+    let url = c.url;
+    for (let depth = 0; depth < 3; depth++) {
+      const r = await get(url);
+      if (!r.ok || !r.headers.get('access-control-allow-origin')) break;
+      const text = await r.text();
+      const next = text.split('\n').map(l => l.trim()).find(l => l && !l.startsWith('#'));
+      if (!text.startsWith('#EXTM3U') || !next) break;
+      url = new URL(next, r.url || url).href;
+      if (text.includes('#EXTINF')) {
+        const seg = await get(url);
+        if (seg.ok) c.status = 'ok';
+        await seg.body?.cancel();
+        break;
+      }
+    }
+  } catch {}
   c.checkedAt = Date.now();
 }
 async function checkAll() {
@@ -59,7 +73,90 @@ async function checkAll() {
   await save();
 }
 
+// Synchronisation IPTV-org, limitée aux chaînes autorisées (variable IPTV_AUTORISEES)
+const CONTINENTS = {
+  Afrique: 'dz ao bj bw bf bi cm cv cf td km cg cd ci dj eg gq er sz et ga gm gh gn gw ke ls lr ly mg mw ml mr mu ma mz na ne ng rw st sn sc sl so za ss sd tz tg tn ug zm zw',
+  Europe: 'al ad at by be ba bg hr cy cz dk ee fi fr de gr hu is ie it lv li lt lu mt md mc me nl mk no pl pt ro ru sm rs sk si es se ch ua uk va xk',
+  'Amérique': 'ag ar bs bb bz bo br ca cl co cr cu dm do ec sv gd gt gy ht hn jm mx ni pa py pe kn lc vc sr tt us uy ve pr',
+  Asie: 'af am az bd bt bn kh cn ge in id jp kz kg la my mv mn mm np kp pk ph sg kr lk tw tj th tl tm uz vn hk mo',
+  'Moyen-Orient': 'bh ir iq il jo kw lb om ps qa sa sy tr ae ye',
+  'Océanie': 'au fj ki mh fm nr nz pw pg ws sb to tv vu'
+};
+const CATEGORIES = { news: 'Actualités', sports: 'Sports', movies: 'Films et divertissement', entertainment: 'Films et divertissement',
+  series: 'Films et divertissement', music: 'Musique', documentary: 'Documentaires', kids: 'Enfants', animation: 'Enfants', religious: 'Religion' };
+const regions = new Intl.DisplayNames(['fr'], { type: 'region' });
+const allowed = () => (process.env.IPTV_AUTORISEES || '').split(',').map(x => x.trim()).filter(Boolean);
+const codeOf = id => id.split('@')[0].split('.').pop().toLowerCase();
+
+function parseM3U(text) {
+  const out = [];
+  let item = null;
+  for (const line of text.split('\n').map(l => l.trim())) {
+    if (line.startsWith('#EXTINF')) {
+      const attr = k => line.match(new RegExp(k + '="([^"]*)"'))?.[1] || '';
+      item = { tvgId: attr('tvg-id'), logo: attr('tvg-logo'), group: attr('group-title'),
+        name: line.replace(/^(?:[^",]|"[^"]*")*,/, '').trim(), restricted: /http-(referrer|user-agent)=/.test(line) };
+    } else if (item && /^#EXTVLCOPT:http-/.test(line)) item.restricted = true;
+    else if (item && line && !line.startsWith('#')) { out.push({ ...item, url: line }); item = null; }
+  }
+  return out;
+}
+
+let syncing = false;
+async function syncIPTV() {
+  if (syncing) return data.syncStats || null;
+  syncing = true;
+  const stats = { startedAt: Date.now(), found: 0, added: 0, updated: 0, duplicates: 0, skipped: 0, deactivated: 0, errors: [] };
+  try {
+    const list = allowed(), isAllowed = id => list.includes(id) || list.includes(id.split('@')[0]);
+    const entries = [];
+    for (const code of new Set(list.map(codeOf))) {
+      try {
+        if (!/^[a-z]{2}$/.test(code)) throw new Error('identifiant invalide');
+        const r = await fetch(`https://iptv-org.github.io/iptv/countries/${code}.m3u`, { signal: AbortSignal.timeout(20000) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        entries.push(...parseM3U(await r.text()).filter(e => isAllowed(e.tvgId)));
+      } catch (e) { stats.errors.push(`${code} : ${e.message}`); }
+    }
+    stats.found = entries.length;
+    data.ignored ||= [];
+    for (const e of entries) {
+      // Flux non sécurisé, exigeant un en-tête spécial, ou supprimé par l'administrateur
+      if (!e.url.startsWith('https://') || e.restricted || data.ignored.includes(e.tvgId)) { stats.skipped++; continue; }
+      const old = data.channels.find(c => c.tvgId === e.tvgId || c.url === e.url);
+      if (old) {
+        // Mise à jour du lien seulement s'il n'a pas été modifié à la main
+        if (old.source === 'iptv-org' && old.tvgId === e.tvgId && old.url === old.sourceUrl && old.url !== e.url) {
+          Object.assign(old, { url: e.url, sourceUrl: e.url, status: 'unknown', active: false });
+          stats.updated++;
+        } else stats.duplicates++;
+        continue;
+      }
+      const code = codeOf(e.tvgId), iso = code === 'uk' ? 'GB' : code.toUpperCase();
+      data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'iptv-org', sourceUrl: e.url, countryCode: iso,
+        name: e.name.slice(0, 200), url: e.url, logo: e.logo.startsWith('https://') ? e.logo : '',
+        country: regions.of(iso), continent: Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '',
+        category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
+        active: false, status: 'unknown', views: 0, createdAt: Date.now() });
+      stats.added++;
+    }
+    // Autorisation retirée : la chaîne est désactivée, jamais supprimée
+    for (const c of data.channels)
+      if (c.source === 'iptv-org' && c.active && !isAllowed(c.tvgId)) { c.active = false; stats.deactivated++; }
+    stats.finishedAt = Date.now();
+    data.syncStats = stats;
+    await save();
+    return stats;
+  } finally { syncing = false; }
+}
+
 // Administration
+app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => {
+  if (syncing) return res.status(409).json({ error: 'Synchronisation déjà en cours.' });
+  res.json(await syncIPTV());
+}));
+app.get('/api/admin/iptv/stats', admin, (req, res) => res.json({ syncing, authorized: allowed(), last: data.syncStats || null,
+  imported: data.channels.filter(c => c.source === 'iptv-org').length }));
 app.get('/api/admin/channels', admin, (req, res) => res.json(data.channels));
 const clean = b => {
   const o = {};
@@ -83,6 +180,8 @@ app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
   Object.assign(c, o); await save(); res.sendStatus(204);
 }));
 app.delete('/api/admin/channels/:id', admin, wrap(async (req, res) => {
+  const gone = data.channels.find(x => x.id === req.params.id);
+  if (gone?.tvgId) data.ignored = [...new Set([...(data.ignored || []), gone.tvgId])];
   data.channels = data.channels.filter(x => x.id !== req.params.id);
   await save(); res.sendStatus(204);
 }));
@@ -108,5 +207,7 @@ app.use((err, req, res, next) => { console.error(err); res.status(err.status || 
   }
   const run = () => checkAll().catch(console.error);
   run(); setInterval(run, 10 * 60e3);
+  const sync = () => syncIPTV().catch(console.error);
+  sync(); setInterval(sync, 24 * 3600e3);
   app.listen(process.env.PORT || 3000, () => console.log('WORLD TV démarré'));
 })();
