@@ -89,6 +89,7 @@ $('#close').onclick = () => { stop(); $('#player').hidden = true; };
 async function adminView() {
   try {
     const [list, users, iptv] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats')]);
+    const lists = await api('/admin/playlists');
     const last = iptv.last;
     const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
       <small>Chaînes autorisées : ${iptv.authorized.length}<br>Importées : ${iptv.imported}<br>Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
@@ -96,7 +97,12 @@ async function adminView() {
       ${last?.errors.length ? '<br>Erreurs : ' + esc(last.errors.join(', ')) : ''}
       ${iptv.authorized.length ? '' : '<br>Ajoutez IPTV_AUTORISEES sur Render pour importer des chaînes.'}</small>
       <div class="row"><button data-sync="1">Synchroniser IPTV</button></div></div>`;
-    $('#admin').innerHTML = panel + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
+    const importer = `<div class="card"><strong>Importer une playlist M3U</strong>
+      <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien https autorisé">
+      <input id="plFile" type="file" accept=".m3u,.m3u8"><button data-import="1">Importer</button>
+      <small>Les chaînes restent cachées jusqu’à leur publication.</small>
+      ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
+    $('#admin').innerHTML = panel + importer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
       <div class="card row"><strong>${esc(c.name)}</strong><small>${c.active ? 'Active' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
       <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer']].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
@@ -116,7 +122,19 @@ async function adminAction(d) {
     }
     await api('/admin/channels' + (c.id ? '/' + c.id : ''), c.id ? 'PUT' : 'POST', body);
   } else if (d.check) await api(`/admin/channels/${d.check}/check`, 'POST');
-  else if (d.toggle) await api('/admin/channels/' + d.toggle, 'PUT', { active: !list.find(x => x.id === d.toggle).active });
+  else if (d.toggle) {
+    const c = list.find(x => x.id === d.toggle), body = { active: !c.active };
+    if (body.active && c.source === 'm3u' && !c.proof) {
+      body.proof = prompt('Qui a autorisé la diffusion, et quand ? (ex. e-mail du directeur, date)');
+      if (!body.proof) return;
+    }
+    await api('/admin/channels/' + c.id, 'PUT', body);
+  } else if (d.import) {
+    const file = $('#plFile').files[0];
+    if (file && file.size > 500000) throw new Error('Fichier trop gros (500 Ko maximum).');
+    const r = await api('/admin/playlists', 'POST', { name: $('#plName').value, url: file ? '' : $('#plUrl').value, content: file ? await file.text() : '' });
+    alert(`Ajoutées : ${r.added}. Doublons : ${r.duplicates}. Ignorées : ${r.skipped}.`);
+  } else if (d.delplaylist && confirm('Supprimer cette playlist et ses chaînes ?')) await api('/admin/playlists/' + d.delplaylist, 'DELETE');
   else if (d.del && confirm('Supprimer cette chaîne ?')) await api('/admin/channels/' + d.del, 'DELETE');
   else if (d.deluser && confirm('Supprimer cet utilisateur ?')) await api('/admin/users/' + d.deluser, 'DELETE');
   await refresh();
