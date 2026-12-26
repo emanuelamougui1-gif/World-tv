@@ -158,6 +158,34 @@ app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => {
 }));
 app.get('/api/admin/iptv/stats', admin, (req, res) => res.json({ syncing, authorized: allowed(), last: data.syncStats || null,
   imported: data.channels.filter(c => c.source === 'iptv-org').length }));
+// Catalogue IPTV-org en consultation : noms et pays seulement, aucun lien vidéo conservé
+let catalogue = { at: 0, list: [] };
+async function loadCatalogue() {
+  if (Date.now() - catalogue.at < 24 * 3600e3) return catalogue.list;
+  const r = await fetch('https://iptv-org.github.io/iptv/index.m3u', { signal: AbortSignal.timeout(60000) });
+  if (!r.ok) throw new Error('Catalogue inaccessible : HTTP ' + r.status);
+  const seen = new Map();
+  for (const e of parseM3U(await r.text()))
+    if (e.tvgId) seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, logo: e.logo.startsWith('https://') ? e.logo : '' });
+  catalogue = { at: Date.now(), list: [...seen.values()] };
+  return catalogue.list;
+}
+app.get('/api/admin/catalogue', admin, wrap(async (req, res) => {
+  const q = String(req.query.q || '').toLowerCase(), list = await loadCatalogue();
+  const found = list.filter(e => q.length === 2 ? codeOf(e.tvgId) === q : e.name.toLowerCase().includes(q));
+  res.json({ total: list.length, found: found.length, items: found.slice(0, 50) });
+}));
+app.post('/api/admin/catalogue', admin, wrap(async (req, res) => {
+  const e = (await loadCatalogue()).find(x => x.tvgId === req.body.tvgId);
+  if (!e) return res.status(404).json({ error: 'Chaîne introuvable.' });
+  if (data.channels.some(c => c.tvgId === e.tvgId)) return res.status(409).json({ error: 'Déjà dans votre liste.' });
+  const code = codeOf(e.tvgId), continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
+  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', proof: '', url: '', name: e.name, logo: e.logo,
+    country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
+    category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture', active: false, status: 'unknown', views: 0, createdAt: Date.now() });
+  await save(); res.sendStatus(201);
+}));
+
 // Playlists M3U : import en attente de validation
 const MAX_PAR_PLAYLIST = 200;
 app.get('/api/admin/playlists', admin, (req, res) => res.json(data.playlists || []));
@@ -206,6 +234,7 @@ const clean = b => {
   for (const k of ['name', 'country', 'continent', 'category', 'url', 'logo', 'proof'])
     if (typeof b[k] === 'string') o[k] = b[k].trim().slice(0, 500);
   if (typeof b.active === 'boolean') o.active = b.active;
+  if (typeof b.refused === 'boolean') o.refused = b.refused;
   return o;
 };
 const https = s => !s || s.startsWith('https://');
@@ -225,6 +254,8 @@ app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
     if (o.url && o.url !== c.url) Object.assign(o, { active: false, proof: '' });
     if (o.active === true && !(o.proof || c.proof)) return res.status(400).json({ error: 'Indiquez qui a autorisé la diffusion.' });
   }
+  if (o.refused) Object.assign(o, { active: false, proof: '' });
+  if (o.active === true && (!(o.url ?? c.url) || (o.refused ?? c.refused))) return res.status(400).json({ error: 'Publication impossible : lien manquant ou chaîne refusée.' });
   Object.assign(c, o); await save(); res.sendStatus(204);
 }));
 app.delete('/api/admin/channels/:id', admin, wrap(async (req, res) => {
