@@ -45,6 +45,20 @@ app.post('/api/channels/:id/view', wrap(async (req, res) => {
   res.sendStatus(204);
 }));
 
+// Vérification des flux
+async function check(c) {
+  try {
+    const r = await fetch(c.url, { signal: AbortSignal.timeout(8000), headers: { Origin: 'https://example.com' } });
+    const ok = r.ok && r.headers.get('access-control-allow-origin') && (await r.text()).startsWith('#EXTM3U');
+    c.status = ok ? 'ok' : 'down';
+  } catch { c.status = 'down'; }
+  c.checkedAt = Date.now();
+}
+async function checkAll() {
+  for (const c of data.channels.filter(x => x.active)) await check(c);
+  await save();
+}
+
 // Administration
 app.get('/api/admin/channels', admin, (req, res) => res.json(data.channels));
 const clean = b => {
@@ -75,12 +89,7 @@ app.delete('/api/admin/channels/:id', admin, wrap(async (req, res) => {
 app.post('/api/admin/channels/:id/check', admin, wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id);
   if (!c) return res.sendStatus(404);
-  try {
-    const r = await fetch(c.url, { signal: AbortSignal.timeout(8000), headers: { Origin: 'https://example.com' } });
-    const ok = r.ok && r.headers.get('access-control-allow-origin') && (await r.text()).startsWith('#EXTM3U');
-    c.status = ok ? 'ok' : 'down';
-  } catch { c.status = 'down'; }
-  c.checkedAt = Date.now(); await save(); res.json({ status: c.status });
+  await check(c); await save(); res.json({ status: c.status });
 }));
 app.get('/api/admin/users', admin, (req, res) => res.json(data.users.map(u => ({ id: u.id, email: u.email, role: u.role }))));
 app.delete('/api/admin/users/:id', admin, wrap(async (req, res) => {
@@ -97,5 +106,7 @@ app.use((err, req, res, next) => { console.error(err); res.status(err.status || 
     data.users = data.users.filter(u => u.email !== email);
     data.users.push(await make(email, pw, 'admin')); await save();
   }
+  const run = () => checkAll().catch(console.error);
+  run(); setInterval(run, 10 * 60e3);
   app.listen(process.env.PORT || 3000, () => console.log('WORLD TV démarré'));
 })();
