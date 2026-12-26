@@ -186,7 +186,8 @@ document.addEventListener('click', async e => {
       if (!found) return;
       current = found; tries = 0;
       history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
-      $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
+      // Nouvelle fenêtre ; si elle est bloquée, lecture dans la page
+      if (!window.open('?watch=' + encodeURIComponent(current.id), '_blank')) showPlayer();
       api(`/channels/${current.id}/view`, 'POST').catch(() => {});
     } else if (d.fav) {
       favorites = favorites.includes(d.fav) ? favorites.filter(x => x !== d.fav) : [...favorites, d.fav];
@@ -231,10 +232,19 @@ document.addEventListener('click', e => {
   history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
   $('#now').textContent = current.name; start();
 });
+function showPlayer() {
+  $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
+}
+// Fenêtre de lecture : seulement le lecteur
+const watchId = new URLSearchParams(location.search).get('watch');
+if (watchId) $('#close').addEventListener('click', () => { window.close(); setTimeout(() => location.replace(location.pathname), 300); });
 $('#q').oninput = render;
 ['continent','country','category'].forEach(k => $('#' + k).onchange = render);
 (async () => {
   ui();
   if (token) try { session(await api('/me')); } catch { token = null; localStorage.removeItem('token'); }
   try { await refresh(); } catch (e) { $('#grid').textContent = e.message; }
+  if (watchId && (current = channels.find(c => c.id === watchId))) {
+    $('main').hidden = true; $('#net').hidden = true; showPlayer();
+  }
 })();
