@@ -56,7 +56,7 @@ function render() {
   list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
   $('#grid').innerHTML = list.map(c => `<article class="card">
-    <div class="logo"><span class="ph">${esc(c.name[0])}</span>${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
+    <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
     <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
   </article>`).join('') || `<p>${t('empty')}</p>`;
@@ -72,24 +72,25 @@ function fail() {
 }
 function start() {
   stop();
-  const v = $('#video'), url = current.url;
+  const v = $('#video'), url = current?.url;
+  if (!url) return fail();
   $('#msg').textContent = t('loading');
-  if (url.includes('.m3u8') && window.Hls?.isSupported()) {
+  const isHls = /\.m3u8?(\?|#|$)/i.test(url) || url.toLowerCase().includes('.m3u8');
+  if (isHls && window.Hls?.isSupported()) {
     hls = new Hls({ capLevelToPlayerSize: true, maxBufferLength: 30 });
     hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal) fail(); });
     hls.loadSource(url); hls.attachMedia(v);
   } else v.src = url;
-  v.play().catch(() => { $('#msg').textContent = '▶'; });
+  v.play().catch(() => { if (current && !$('#player').hidden) $('#msg').textContent = '▶'; });
 }
 $('#video').onplaying = () => { tries = 0; $('#msg').textContent = ''; $('#live').hidden = false; };
 $('#video').onerror = () => { if (!hls && $('#video').getAttribute('src')) fail(); };
 $('#retry').onclick = () => { tries = 0; start(); };
-$('#close').onclick = () => { stop(); $('#player').hidden = true; };
+$('#close').onclick = () => { current = null; stop(); $('#player').hidden = true; };
 
 async function adminView() {
   try {
-    const [list, users, iptv] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats')]);
-    const lists = await api('/admin/playlists');
+    const [list, users, iptv, lists] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats'), api('/admin/playlists')]);
     const last = iptv.last;
     const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
       <small>Chaînes autorisées : ${iptv.authorized.length}<br>Importées : ${iptv.imported}<br>Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
@@ -97,15 +98,15 @@ async function adminView() {
       ${last?.errors.length ? '<br>Erreurs : ' + esc(last.errors.join(', ')) : ''}
       ${iptv.authorized.length ? '' : '<br>Ajoutez IPTV_AUTORISEES sur Render pour importer des chaînes.'}</small>
       <div class="row"><button data-sync="1">Synchroniser IPTV</button></div></div>`;
-    const importer = `<div class="card"><strong>Importer une playlist M3U</strong>
-      <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien https autorisé">
-      <input id="plFile" type="file" accept=".m3u,.m3u8"><button data-import="1">Importer</button>
-      <small>Les chaînes restent cachées jusqu’à leur publication.</small>
+    const importer = `<div class="card"><strong>Importer une playlist M3U / M3U8</strong>
+      <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien http ou https de la playlist">
+      <input id="plFile" type="file" accept=".m3u,.m3u8">
+      <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes importées</label>
+      <button data-import="1">Importer</button>
       ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
     const explorer = `<div class="card"><strong>Catalogue IPTV-org (consultation)</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
-    const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.proof ? (c.url ? 'Importée, en attente de validation' : 'En attente de validation, sans lien')
-      : c.status === 'ok' ? 'Autorisation vérifiée, flux vérifié' : 'Autorisation vérifiée';
+    const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
     $('#admin').innerHTML = panel + importer + explorer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
       <div class="card row"><strong>${esc(c.name)}</strong><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
       <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
@@ -119,7 +120,7 @@ async function adminAction(d) {
   if (d.sync) await api('/admin/iptv/sync', 'POST');
   else if ('edit' in d) {
     const c = list.find(x => x.id === d.edit) || {}, body = {};
-    for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (https)'],['logo','Lien du logo (https, facultatif)']]) {
+    for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (http ou https)'],['logo','Lien du logo (http ou https, facultatif)']]) {
       const v = prompt(label, c[k] || '');
       if (v === null) return;
       body[k] = v;
@@ -133,18 +134,15 @@ async function adminAction(d) {
     $('#catList').innerHTML = `<small>${r.found} résultat(s) sur ${r.total}, 50 affichés au maximum</small>` +
       r.items.map(e => `<div class="row">${esc(e.name)} <button data-retain="${esc(e.tvgId)}">Retenir</button></div>`).join('');
     return;
-  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Ajoutée en attente de validation.'); }
+  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Ajoutée à la liste (pensez à ajouter un lien de flux).'); }
   else if (d.toggle) {
-    const c = list.find(x => x.id === d.toggle), body = { active: !c.active };
-    if (body.active && c.source === 'm3u' && !c.proof) {
-      body.proof = prompt('Qui a autorisé la diffusion, et quand ? (ex. e-mail du directeur, date)');
-      if (!body.proof) return;
-    }
-    await api('/admin/channels/' + c.id, 'PUT', body);
+    const c = list.find(x => x.id === d.toggle);
+    if (!c) return;
+    await api('/admin/channels/' + c.id, 'PUT', { active: !c.active });
   } else if (d.import) {
     const file = $('#plFile').files[0];
     if (file && file.size > 500000) throw new Error('Fichier trop gros (500 Ko maximum).');
-    const r = await api('/admin/playlists', 'POST', { name: $('#plName').value, url: file ? '' : $('#plUrl').value, content: file ? await file.text() : '' });
+    const r = await api('/admin/playlists', 'POST', { name: $('#plName').value, url: file ? '' : $('#plUrl').value, content: file ? await file.text() : '', active: $('#plActive') ? $('#plActive').checked : true });
     alert(`Ajoutées : ${r.added}. Doublons : ${r.duplicates}. Ignorées : ${r.skipped}.`);
   } else if (d.delplaylist && confirm('Supprimer cette playlist et ses chaînes ?')) await api('/admin/playlists/' + d.delplaylist, 'DELETE');
   else if (d.del && confirm('Supprimer cette chaîne ?')) await api('/admin/channels/' + d.del, 'DELETE');
@@ -163,7 +161,9 @@ document.addEventListener('click', async e => {
   try {
     if (d.tab) { tab = d.tab; ui(); }
     else if (d.play) {
-      current = channels.find(c => c.id === d.play); tries = 0;
+      const found = channels.find(c => c.id === d.play);
+      if (!found) return;
+      current = found; tries = 0;
       history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
       $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
       api(`/channels/${current.id}/view`, 'POST').catch(() => {});
