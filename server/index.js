@@ -46,16 +46,31 @@ app.post('/api/channels/:id/view', wrap(async (req, res) => {
   res.sendStatus(204);
 }));
 
-// Vérification des flux : la playlist ET un premier segment vidéo doivent répondre
+const isHttp = s => typeof s === 'string' && /^https?:\/\//i.test(s);
+const validUrl = s => !s || isHttp(s);
+
+// Vérification des flux : playlist HLS (+ premier segment) ou flux média HTTP/HTTPS
 const get = url => fetch(url, { signal: AbortSignal.timeout(10000), headers: { Origin: 'https://example.com' } });
 async function check(c) {
+  if (!c.url) { c.status = 'unknown'; c.checkedAt = Date.now(); return; }
   c.status = 'down';
   try {
     let url = c.url;
     for (let depth = 0; depth < 3; depth++) {
       const r = await get(url);
-      if (!r.ok || !r.headers.get('access-control-allow-origin')) break;
-      const text = await r.text();
+      if (!r.ok) break;
+      const ct = (r.headers.get('content-type') || '').toLowerCase();
+      const isPlaylist = ct.includes('mpegurl') || ct.includes('text') || /\.m3u8?(\?|#|$)/i.test(url);
+      if (!isPlaylist) {
+        c.status = 'ok';
+        await r.body?.cancel();
+        break;
+      }
+      if (!r.headers.get('access-control-allow-origin')) {
+        await r.body?.cancel();
+        break;
+      }
+      const text = (await r.text()).replace(/^\uFEFF/, '').trimStart();
       const next = text.split('\n').map(l => l.trim()).find(l => l && !l.startsWith('#'));
       if (!text.startsWith('#EXTM3U') || !next) break;
       url = new URL(next, r.url || url).href;
@@ -92,13 +107,22 @@ const codeOf = id => id.split('@')[0].split('.').pop().toLowerCase();
 function parseM3U(text) {
   const out = [];
   let item = null;
-  for (const line of text.split('\n').map(l => l.trim())) {
+  for (const line of text.replace(/^\uFEFF/, '').split('\n').map(l => l.trim())) {
     if (line.startsWith('#EXTINF')) {
-      const attr = k => line.match(new RegExp(k + '="([^"]*)"'))?.[1] || '';
+      const attr = k => {
+        const m = line.match(new RegExp(k + '=(?:"([^"]*)"|\'([^\']*)\')', 'i'));
+        return m ? (m[1] ?? m[2] ?? '') : '';
+      };
       item = { tvgId: attr('tvg-id'), logo: attr('tvg-logo'), group: attr('group-title'),
-        name: line.replace(/^(?:[^",]|"[^"]*")*,/, '').trim(), restricted: /http-(referrer|user-agent)=/.test(line) };
-    } else if (item && /^#EXTVLCOPT:http-/.test(line)) item.restricted = true;
-    else if (item && line && !line.startsWith('#')) { out.push({ ...item, url: line }); item = null; }
+        name: line.replace(/^(?:[^",]|"[^"]*")*,/, '').trim(), restricted: /http-(referrer|user-agent)=/i.test(line) };
+    } else if (item && line.startsWith('#EXTGRP:') && !item.group) {
+      item.group = line.slice(8).trim();
+    } else if (item && /^#EXTVLCOPT:http-/i.test(line)) {
+      item.restricted = true;
+    } else if (item && line && !line.startsWith('#')) {
+      out.push({ ...item, url: line });
+      item = null;
+    }
   }
   return out;
 }
@@ -122,8 +146,8 @@ async function syncIPTV() {
     stats.found = entries.length;
     data.ignored ||= [];
     for (const e of entries) {
-      // Flux non sécurisé, exigeant un en-tête spécial, ou supprimé par l'administrateur
-      if (!e.url.startsWith('https://') || e.restricted || data.ignored.includes(e.tvgId)) { stats.skipped++; continue; }
+      // Flux incompatible, exigeant un en-tête spécial, ou supprimé par l'administrateur
+      if (!isHttp(e.url) || e.restricted || data.ignored.includes(e.tvgId)) { stats.skipped++; continue; }
       const old = data.channels.find(c => c.tvgId === e.tvgId || c.url === e.url);
       if (old) {
         // Mise à jour du lien seulement s'il n'a pas été modifié à la main
@@ -135,7 +159,7 @@ async function syncIPTV() {
       }
       const code = codeOf(e.tvgId), iso = code === 'uk' ? 'GB' : code.toUpperCase();
       data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'iptv-org', sourceUrl: e.url, countryCode: iso,
-        name: e.name.slice(0, 200), url: e.url, logo: e.logo.startsWith('https://') ? e.logo : '',
+        name: e.name.slice(0, 200), url: e.url, logo: isHttp(e.logo) ? e.logo : '',
         country: regions.of(iso), continent: Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '',
         category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
         active: false, status: 'unknown', views: 0, createdAt: Date.now() });
@@ -166,7 +190,7 @@ async function loadCatalogue() {
   if (!r.ok) throw new Error('Catalogue inaccessible : HTTP ' + r.status);
   const seen = new Map();
   for (const e of parseM3U(await r.text()))
-    if (e.tvgId) seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, logo: e.logo.startsWith('https://') ? e.logo : '' });
+    if (e.tvgId) seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, logo: isHttp(e.logo) ? e.logo : '' });
   catalogue = { at: Date.now(), list: [...seen.values()] };
   return catalogue.list;
 }
@@ -180,43 +204,45 @@ app.post('/api/admin/catalogue', admin, wrap(async (req, res) => {
   if (!e) return res.status(404).json({ error: 'Chaîne introuvable.' });
   if (data.channels.some(c => c.tvgId === e.tvgId)) return res.status(409).json({ error: 'Déjà dans votre liste.' });
   const code = codeOf(e.tvgId), continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
-  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', proof: '', url: '', name: e.name, logo: e.logo,
+  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', url: '', name: e.name, logo: e.logo,
     country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
     category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture', active: false, status: 'unknown', views: 0, createdAt: Date.now() });
   await save(); res.sendStatus(201);
 }));
 
-// Playlists M3U : import en attente de validation
+// Playlists M3U / M3U8 : import direct sans exiger d'e-mail par chaîne
 const MAX_PAR_PLAYLIST = 200;
 app.get('/api/admin/playlists', admin, (req, res) => res.json(data.playlists || []));
 app.post('/api/admin/playlists', admin, wrap(async (req, res) => {
   const fail = m => res.status(400).json({ error: m });
   const name = String(req.body.name || '').trim().slice(0, 80), url = String(req.body.url || '').trim();
+  const active = req.body.active !== false;
   let text = String(req.body.content || '');
   if (!name) return fail('Donnez un nom à la playlist.');
   if (/iptv-org/i.test(url)) return fail('Le catalogue public IPTV-org n’est pas accepté : les droits ne sont pas établis.');
   if (url) {
-    if (!url.startsWith('https://')) return fail('Lien https obligatoire.');
+    if (!isHttp(url)) return fail('Lien http ou https obligatoire.');
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
       if (!r.ok) return fail('Lien inaccessible : HTTP ' + r.status);
       text = await r.text();
     } catch { return fail('Lien inaccessible ou trop lent.'); }
   }
+  text = text.replace(/^\uFEFF/, '');
   if (text.length > 500000 || !text.trimStart().startsWith('#EXTM3U')) return fail('Fichier M3U invalide ou trop gros.');
   const entries = parseM3U(text);
   if (entries.length > MAX_PAR_PLAYLIST) return fail(`Maximum ${MAX_PAR_PLAYLIST} chaînes par playlist.`);
   const playlist = { id: randomUUID(), name, createdAt: Date.now() }, stats = { added: 0, duplicates: 0, skipped: 0 };
   for (const e of entries) {
-    if (!e.url.startsWith('https://') || e.restricted) { stats.skipped++; continue; }
+    if (!isHttp(e.url) || e.restricted) { stats.skipped++; continue; }
     if (data.channels.some(c => c.url === e.url || (e.tvgId && c.tvgId === e.tvgId))) { stats.duplicates++; continue; }
     const code = e.tvgId ? codeOf(e.tvgId) : '';
     const continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
-    data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', playlistId: playlist.id, proof: '',
-      name: e.name.slice(0, 200) || 'Sans nom', url: e.url, logo: e.logo.startsWith('https://') ? e.logo : '',
+    data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', playlistId: playlist.id,
+      name: e.name.slice(0, 200) || 'Sans nom', url: e.url, logo: isHttp(e.logo) ? e.logo : '',
       country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
       category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
-      active: false, status: 'unknown', views: 0, createdAt: Date.now() });
+      active, status: 'unknown', views: 0, createdAt: Date.now() });
     stats.added++;
   }
   (data.playlists ||= []).push(playlist);
@@ -237,24 +263,18 @@ const clean = b => {
   if (typeof b.refused === 'boolean') o.refused = b.refused;
   return o;
 };
-const https = s => !s || s.startsWith('https://');
 app.post('/api/admin/channels', admin, wrap(async (req, res) => {
   const c = clean(req.body);
-  if (!c.name || !c.url || !https(c.url) || !https(c.logo)) return res.status(400).json({ error: 'Nom et lien https obligatoires.' });
+  if (!c.name || !c.url || !validUrl(c.url) || !validUrl(c.logo)) return res.status(400).json({ error: 'Nom et lien http/https obligatoires.' });
   data.channels.push({ id: randomUUID(), logo: '', active: true, status: 'unknown', views: 0, createdAt: Date.now(), ...c });
   await save(); res.sendStatus(201);
 }));
 app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id), o = clean(req.body);
   if (!c) return res.sendStatus(404);
-  if (!https(o.url) || !https(o.logo)) return res.status(400).json({ error: 'Liens https seulement.' });
+  if (!validUrl(o.url) || !validUrl(o.logo)) return res.status(400).json({ error: 'Liens http ou https seulement.' });
   if (o.url && o.url !== c.url) c.status = 'unknown';
-  // Chaîne issue d'une playlist : publication seulement avec une référence d'autorisation
-  if (c.source === 'm3u') {
-    if (o.url && o.url !== c.url) Object.assign(o, { active: false, proof: '' });
-    if (o.active === true && !(o.proof || c.proof)) return res.status(400).json({ error: 'Indiquez qui a autorisé la diffusion.' });
-  }
-  if (o.refused) Object.assign(o, { active: false, proof: '' });
+  if (o.refused) Object.assign(o, { active: false });
   if (o.active === true && (!(o.url ?? c.url) || (o.refused ?? c.refused))) return res.status(400).json({ error: 'Publication impossible : lien manquant ou chaîne refusée.' });
   Object.assign(c, o); await save(); res.sendStatus(204);
 }));
