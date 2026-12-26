@@ -104,7 +104,7 @@ async function adminView() {
       <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes importées</label>
       <button data-import="1">Importer</button>
       ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
-    const explorer = `<div class="card"><strong>Catalogue IPTV-org (consultation)</strong>
+    const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
     $('#admin').innerHTML = panel + importer + explorer + `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
@@ -134,7 +134,7 @@ async function adminAction(d) {
     $('#catList').innerHTML = `<small>${r.found} résultat(s) sur ${r.total}, 50 affichés au maximum</small>` +
       r.items.map(e => `<div class="row">${esc(e.name)} <button data-retain="${esc(e.tvgId)}">Retenir</button></div>`).join('');
     return;
-  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Ajoutée à la liste (pensez à ajouter un lien de flux).'); }
+  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Chaîne ajoutée avec son lien de flux. Cliquez sur « Activer » dans la liste pour la publier.'); }
   else if (d.toggle) {
     const c = list.find(x => x.id === d.toggle);
     if (!c) return;
