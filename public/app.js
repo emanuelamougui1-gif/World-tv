@@ -56,7 +56,7 @@ function render() {
   list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
   $('#grid').innerHTML = list.map(c => `<article class="card">
-    ${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="">` : `<div class="ph">${esc(c.name[0])}</div>`}
+    <div class="logo"><span class="ph">${esc(c.name[0])}</span>${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
     <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
   </article>`).join('') || `<p>${t('empty')}</p>`;
@@ -143,6 +143,8 @@ document.addEventListener('click', async e => {
     else if (b.closest('#admin')) await adminAction(d);
   } catch (err) { $('#auth').open ? $('#authMsg').textContent = err.message : alert(err.message); }
 });
+// Logo introuvable : on garde l'initiale de la chaîne
+$('#grid').addEventListener('error', e => e.target.matches('img') && e.target.remove(), true);
 $('#q').oninput = render;
 ['continent','country','category'].forEach(k => $('#' + k).onchange = render);
 (async () => {
