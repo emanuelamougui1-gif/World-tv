@@ -86,3 +86,21 @@ body:has(#admin:not([hidden])) .hero{display:none}
 #grid:not([hidden]){display:flex;gap:14px;overflow-x:auto;scroll-snap-type:x mandatory;padding:10px 4px 22px;scrollbar-width:thin;scrollbar-color:var(--violet) transparent}
 #grid .card{flex:0 0 min(74vw,270px);scroll-snap-align:center;border-radius:24px;animation:in .5s both}
 #grid .card .logo{aspect-ratio:16/10}#grid .card strong{font-size:1.1rem}#grid>p{margin:auto}
+
+/* Design 5 : accueil façon application */
+:root{--bg:#070b1a;--panel:#111a33;--violet:#4f7cff;--gold:#ff7a59;--text:#f5f7ff;--line:#4f7cff33}
+body{padding-bottom:110px;background:radial-gradient(90% 40% at 50% 0,#1b2a6b,transparent) no-repeat,var(--bg)}
+.hero{display:none}
+#tabs{position:fixed;top:auto;bottom:0;left:0;right:0;z-index:8;margin:0;padding:10px;gap:6px;background:#0a1024f5;border-top:1px solid var(--line)}
+#tabs button{flex:1 0 auto;border:0;background:none;font-size:.8rem}
+#tabs button.on{background:linear-gradient(120deg,#4f7cff,#ff5c8a);box-shadow:none}
+#net{bottom:62px;left:auto;right:8px;padding:4px 10px;border:1px solid var(--line);border-radius:99px;font-size:.68rem}
+#grid:not([hidden]){display:block;overflow:visible;padding:8px 0}
+.star{min-height:210px;display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-start;padding:20px;border-radius:26px;background:linear-gradient(125deg,#4f7cff,#7b3ff2 45%,#ff5c8a 75%,#ff9a3d) 0/220%;animation:shine 9s linear infinite;box-shadow:0 18px 40px #4f7cff55}
+.star h2{margin:6px 0 0;font-size:1.8rem;line-height:1.2}.star p{margin:4px 0 14px}.star small{font-weight:800;letter-spacing:.15em}
+.star button{background:#fff;color:#111a33;border:0;border-radius:99px;font-weight:800;padding:11px 26px}
+.shelf h2{font-size:1.05rem;margin:22px 0 6px;border-left:4px solid #ff5c8a;padding-left:10px}
+.rail{display:flex;gap:12px;overflow-x:auto;scroll-snap-type:x mandatory;padding:6px 2px 12px}
+#grid .rail .card{flex:0 0 min(58vw,220px);scroll-snap-align:start;border-radius:18px}
+#grid .rail .card strong{font-size:.95rem}
+[data-play]{background:linear-gradient(120deg,#4f7cff,#ff5c8a)}

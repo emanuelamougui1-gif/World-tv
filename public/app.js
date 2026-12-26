@@ -55,11 +55,22 @@ function render() {
   const q = $('#q').value.toLowerCase();
   list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
-  $('#grid').innerHTML = list.map(c => `<article class="card">
+  const card = c => `<article class="card">
     <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
     <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
-  </article>`).join('') || `<p>${t('empty')}</p>`;
+  </article>`;
+  const row = (title, items) => `<section class="shelf"><h2>${title}</h2><div class="rail">${items.map(card).join('')}</div></section>`;
+  const home = tab === 'all' && !q && ['continent','country','category'].every(k => !$('#' + k).value);
+  let html = '';
+  if (home && list.length) {
+    const star = [...list].sort((x, y) => (y.status === 'ok') - (x.status === 'ok') || y.views - x.views)[0];
+    html = `<div class="star"><small>${lang === 'fr' ? 'À LA UNE' : 'FEATURED'}</small><h2>${esc(star.name)}</h2>
+      <p>${esc(star.country)} · ${esc(star.category)}</p><button data-play="${star.id}">${t('watch')}</button></div>` +
+      [...new Set([...CATS, ...list.map(c => c.category)])].map(k => [k, list.filter(c => c.category === k)])
+        .filter(([, items]) => items.length).map(([k, items]) => row(esc(k), items)).join('');
+  } else if (list.length) html = row(t(tab), list);
+  $('#grid').innerHTML = html || `<p>${t('empty')}</p>`;
 }
 // Icône officielle du site pour les chaînes sans logo
 const SITES = { 'France 24': 'france24.com', 'DW ': 'dw.com', 'Al Jazeera': 'aljazeera.com', 'NHK': 'nhk.or.jp' };
@@ -210,6 +221,16 @@ addEventListener('online', network); addEventListener('offline', network);
 navigator.connection?.addEventListener('change', network);
 $('#lang').addEventListener('click', () => setTimeout(network));
 setInterval(network, 5000); network();
+// Zapping : chaîne précédente ou suivante
+$('#close').insertAdjacentHTML('beforebegin', '<button data-step="-1">⏮</button> <button data-step="1">⏭</button> ');
+document.addEventListener('click', e => {
+  const step = Number(e.target.closest('[data-step]')?.dataset.step);
+  if (!step || !current || !channels.length) return;
+  const i = channels.findIndex(c => c.id === current.id);
+  current = channels[(i + step + channels.length) % channels.length]; tries = 0;
+  history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
+  $('#now').textContent = current.name; start();
+});
 $('#q').oninput = render;
 ['continent','country','category'].forEach(k => $('#' + k).onchange = render);
 (async () => {
