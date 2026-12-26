@@ -1,0 +1,152 @@
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const T = {
+  fr: { all:'Toutes', fav:'Favoris', hist:'Historique', pop:'Populaires', recent:'Récentes', admin:'Admin', search:'Nom, pays, catégorie', continent:'Continent', country:'Pays', category:'Catégorie', login:'Connexion', register:'Inscription', logout:'Déconnexion', close:'Fermer', retry:'Réessayer', watch:'Regarder', empty:'Aucune chaîne ici pour le moment.', loading:'Chargement…', down:'Chaîne temporairement indisponible.', again:'Reconnexion…', unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible' },
+  en: { all:'All', fav:'Favourites', hist:'History', pop:'Popular', recent:'Recent', admin:'Admin', search:'Name, country, category', continent:'Continent', country:'Country', category:'Category', login:'Log in', register:'Sign up', logout:'Log out', close:'Close', retry:'Retry', watch:'Watch', empty:'No channels here yet.', loading:'Loading…', down:'Channel temporarily unavailable.', again:'Reconnecting…', unknown:'Not checked', ok:'Checked', bad:'Unavailable' }
+};
+const CONT = ['Afrique','Europe','Amérique','Asie','Moyen-Orient','Océanie'];
+const CATS = ['Actualités','Sports','Films et divertissement','Musique','Documentaires','Enfants','Culture','Religion'];
+const read = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } };
+let lang = localStorage.getItem('lang') || 'fr', token = localStorage.getItem('token'), me = null;
+let channels = [], tab = 'all', favorites = read('favorites'), history = read('history');
+let hls, current, tries = 0, timer;
+const t = k => T[lang][k];
+
+async function api(url, method = 'GET', body) {
+  const r = await fetch('/api' + url, { method, headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) }, body: body && JSON.stringify(body) });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(j?.error || 'Erreur ' + r.status);
+  return j;
+}
+function store() {
+  localStorage.setItem('favorites', JSON.stringify(favorites));
+  localStorage.setItem('history', JSON.stringify(history));
+  if (me) api('/me', 'PUT', { favorites, history }).catch(console.error);
+}
+const options = (el, label, values) => {
+  const old = el.value;
+  el.innerHTML = `<option value="">${label}</option>` + values.map(v => `<option>${esc(v)}</option>`).join('');
+  el.value = old;
+};
+function ui() {
+  document.documentElement.lang = lang;
+  $('#lang').textContent = lang === 'fr' ? 'EN' : 'FR';
+  $('#account').textContent = me ? t('logout') : t('login');
+  $('#q').placeholder = t('search');
+  $('#retry').textContent = t('retry'); $('#close').textContent = t('close');
+  const b = document.querySelectorAll('#auth button');
+  b[0].textContent = t('login'); b[1].textContent = t('register'); b[2].textContent = t('close');
+  const tabs = ['all','pop','recent','fav','hist', ...(me?.role === 'admin' ? ['admin'] : [])];
+  $('#tabs').innerHTML = tabs.map(k => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${t(k)}</button>`).join('');
+  options($('#continent'), t('continent'), CONT);
+  options($('#country'), t('country'), [...new Set(channels.map(c => c.country))].sort());
+  options($('#category'), t('category'), CATS);
+  render();
+}
+function render() {
+  $('#admin').hidden = tab !== 'admin';
+  $('#grid').hidden = $('.filters').hidden = tab === 'admin';
+  if (tab === 'admin') return adminView();
+  let list = [...channels];
+  if (tab === 'pop') list.sort((a, b) => b.views - a.views);
+  if (tab === 'recent') list.sort((a, b) => b.createdAt - a.createdAt);
+  if (tab === 'fav') list = list.filter(c => favorites.includes(c.id));
+  if (tab === 'hist') list = history.map(id => channels.find(c => c.id === id)).filter(Boolean);
+  const q = $('#q').value.toLowerCase();
+  list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
+    ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
+  $('#grid').innerHTML = list.map(c => `<article class="card">
+    ${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="">` : `<div class="ph">${esc(c.name[0])}</div>`}
+    <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
+    <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
+  </article>`).join('') || `<p>${t('empty')}</p>`;
+}
+function stop() {
+  clearTimeout(timer); hls?.destroy(); hls = null;
+  const v = $('#video'); v.pause(); v.removeAttribute('src'); v.load(); $('#live').hidden = true;
+}
+function fail() {
+  stop();
+  if (tries++ < 3) { $('#msg').textContent = t('again'); timer = setTimeout(start, 3000 * tries); }
+  else $('#msg').textContent = t('down');
+}
+function start() {
+  stop();
+  const v = $('#video'), url = current.url;
+  $('#msg').textContent = t('loading');
+  if (url.includes('.m3u8') && window.Hls?.isSupported()) {
+    hls = new Hls({ capLevelToPlayerSize: true, maxBufferLength: 30 });
+    hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal) fail(); });
+    hls.loadSource(url); hls.attachMedia(v);
+  } else v.src = url;
+  v.play().catch(() => { $('#msg').textContent = '▶'; });
+}
+$('#video').onplaying = () => { tries = 0; $('#msg').textContent = ''; $('#live').hidden = false; };
+$('#video').onerror = () => { if (!hls && $('#video').getAttribute('src')) fail(); };
+$('#retry').onclick = () => { tries = 0; start(); };
+$('#close').onclick = () => { stop(); $('#player').hidden = true; };
+
+async function adminView() {
+  try {
+    const [list, users] = await Promise.all([api('/admin/channels'), api('/admin/users')]);
+    $('#admin').innerHTML = `<button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
+      <div class="card row"><strong>${esc(c.name)}</strong><small>${c.active ? 'Active' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
+      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer']].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+      `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
+    $('#admin').list = list;
+  } catch (e) { $('#admin').textContent = e.message; }
+}
+async function refresh() { channels = await api('/channels'); ui(); }
+async function adminAction(d) {
+  const list = $('#admin').list || [];
+  if ('edit' in d) {
+    const c = list.find(x => x.id === d.edit) || {}, body = {};
+    for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (https)'],['logo','Lien du logo (https, facultatif)']]) {
+      const v = prompt(label, c[k] || '');
+      if (v === null) return;
+      body[k] = v;
+    }
+    await api('/admin/channels' + (c.id ? '/' + c.id : ''), c.id ? 'PUT' : 'POST', body);
+  } else if (d.check) await api(`/admin/channels/${d.check}/check`, 'POST');
+  else if (d.toggle) await api('/admin/channels/' + d.toggle, 'PUT', { active: !list.find(x => x.id === d.toggle).active });
+  else if (d.del && confirm('Supprimer cette chaîne ?')) await api('/admin/channels/' + d.del, 'DELETE');
+  else if (d.deluser && confirm('Supprimer cet utilisateur ?')) await api('/admin/users/' + d.deluser, 'DELETE');
+  await refresh();
+}
+function session(user) {
+  me = user;
+  favorites = [...new Set([...user.favorites, ...favorites])];
+  history = [...new Set([...history, ...user.history])].slice(0, 50);
+  store();
+}
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const d = b.dataset;
+  try {
+    if (d.tab) { tab = d.tab; ui(); }
+    else if (d.play) {
+      current = channels.find(c => c.id === d.play); tries = 0;
+      history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
+      $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
+      api(`/channels/${current.id}/view`, 'POST').catch(() => {});
+    } else if (d.fav) {
+      favorites = favorites.includes(d.fav) ? favorites.filter(x => x !== d.fav) : [...favorites, d.fav];
+      store(); render();
+    } else if (d.auth) {
+      const r = await api('/' + d.auth, 'POST', { email: $('#email').value, password: $('#password').value });
+      token = r.token; localStorage.setItem('token', token); session(r.user); $('#auth').close(); ui();
+    } else if (b.id === 'account') {
+      if (!me) return $('#auth').showModal();
+      me = token = null; favorites = []; history = []; tab = 'all';
+      ['token','favorites','history'].forEach(k => localStorage.removeItem(k)); ui();
+    } else if (b.id === 'lang') { lang = lang === 'fr' ? 'en' : 'fr'; localStorage.setItem('lang', lang); ui(); }
+    else if (b.closest('#admin')) await adminAction(d);
+  } catch (err) { $('#auth').open ? $('#authMsg').textContent = err.message : alert(err.message); }
+});
+$('#q').oninput = render;
+['continent','country','category'].forEach(k => $('#' + k).onchange = render);
+(async () => {
+  ui();
+  if (token) try { session(await api('/me')); } catch { token = null; localStorage.removeItem('token'); }
+  try { await refresh(); } catch (e) { $('#grid').textContent = e.message; }
+})();

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WORLD TV</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<header><h1>WORLD TV</h1><button id="lang">EN</button><button id="account"></button></header>
+<section id="player" hidden>
+  <div class="screen"><video id="video" controls playsinline></video><span id="live" hidden>LIVE</span></div>
+  <p id="msg" role="status"></p><h2 id="now"></h2>
+  <button id="retry"></button> <button id="close"></button>
+</section>
+<main>
+  <nav id="tabs"></nav>
+  <div class="filters"><input id="q" type="search"><select id="continent"></select><select id="country"></select><select id="category"></select></div>
+  <div id="grid"></div>
+  <section id="admin" hidden></section>
+</main>
+<dialog id="auth"><form method="dialog">
+  <input id="email" type="email" placeholder="E-mail"><input id="password" type="password" placeholder="Mot de passe / Password">
+  <p id="authMsg"></p>
+  <button type="button" data-auth="login"></button> <button type="button" data-auth="register"></button> <button></button>
+</form></dialog>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="app.js"></script>
+</body></html>
