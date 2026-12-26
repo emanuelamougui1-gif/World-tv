@@ -146,11 +146,9 @@ async function syncIPTV() {
     stats.found = entries.length;
     data.ignored ||= [];
     for (const e of entries) {
-      // Flux incompatible, exigeant un en-tête spécial, ou supprimé par l'administrateur
       if (!isHttp(e.url) || e.restricted || data.ignored.includes(e.tvgId)) { stats.skipped++; continue; }
       const old = data.channels.find(c => c.tvgId === e.tvgId || c.url === e.url);
       if (old) {
-        // Mise à jour du lien seulement s'il n'a pas été modifié à la main
         if (old.source === 'iptv-org' && old.tvgId === e.tvgId && old.url === old.sourceUrl && old.url !== e.url) {
           Object.assign(old, { url: e.url, sourceUrl: e.url, status: 'unknown', active: false });
           stats.updated++;
@@ -165,7 +163,6 @@ async function syncIPTV() {
         active: false, status: 'unknown', views: 0, createdAt: Date.now() });
       stats.added++;
     }
-    // Autorisation retirée : la chaîne est désactivée, jamais supprimée
     for (const c of data.channels)
       if (c.source === 'iptv-org' && c.active && !isAllowed(c.tvgId)) { c.active = false; stats.deactivated++; }
     stats.finishedAt = Date.now();
@@ -182,15 +179,20 @@ app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => {
 }));
 app.get('/api/admin/iptv/stats', admin, (req, res) => res.json({ syncing, authorized: allowed(), last: data.syncStats || null,
   imported: data.channels.filter(c => c.source === 'iptv-org').length }));
-// Catalogue IPTV-org en consultation : noms et pays seulement, aucun lien vidéo conservé
+
+// Catalogue IPTV-org : conserve les liens HTTP/HTTPS compatibles pour les chaînes retenues
 let catalogue = { at: 0, list: [] };
 async function loadCatalogue() {
   if (Date.now() - catalogue.at < 24 * 3600e3) return catalogue.list;
   const r = await fetch('https://iptv-org.github.io/iptv/index.m3u', { signal: AbortSignal.timeout(60000) });
   if (!r.ok) throw new Error('Catalogue inaccessible : HTTP ' + r.status);
   const seen = new Map();
-  for (const e of parseM3U(await r.text()))
-    if (e.tvgId) seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, logo: isHttp(e.logo) ? e.logo : '' });
+  for (const e of parseM3U(await r.text())) {
+    if (!e.tvgId || !isHttp(e.url) || e.restricted) continue;
+    const prev = seen.get(e.tvgId);
+    if (!prev || (e.url.startsWith('https://') && !prev.url.startsWith('https://')))
+      seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, url: e.url, logo: isHttp(e.logo) ? e.logo : '' });
+  }
   catalogue = { at: Date.now(), list: [...seen.values()] };
   return catalogue.list;
 }
@@ -202,9 +204,9 @@ app.get('/api/admin/catalogue', admin, wrap(async (req, res) => {
 app.post('/api/admin/catalogue', admin, wrap(async (req, res) => {
   const e = (await loadCatalogue()).find(x => x.tvgId === req.body.tvgId);
   if (!e) return res.status(404).json({ error: 'Chaîne introuvable.' });
-  if (data.channels.some(c => c.tvgId === e.tvgId)) return res.status(409).json({ error: 'Déjà dans votre liste.' });
+  if (data.channels.some(c => c.tvgId === e.tvgId || c.url === e.url)) return res.status(409).json({ error: 'Déjà dans votre liste.' });
   const code = codeOf(e.tvgId), continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
-  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', url: '', name: e.name, logo: e.logo,
+  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', url: e.url, name: e.name, logo: e.logo,
     country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
     category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture', active: false, status: 'unknown', views: 0, createdAt: Date.now() });
   await save(); res.sendStatus(201);
@@ -275,7 +277,10 @@ app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
   if (!validUrl(o.url) || !validUrl(o.logo)) return res.status(400).json({ error: 'Liens http ou https seulement.' });
   if (o.url && o.url !== c.url) c.status = 'unknown';
   if (o.refused) Object.assign(o, { active: false });
-  if (o.active === true && (!(o.url ?? c.url) || (o.refused ?? c.refused))) return res.status(400).json({ error: 'Publication impossible : lien manquant ou chaîne refusée.' });
+  if (o.active === true) {
+    if (!(o.url ?? c.url)) return res.status(400).json({ error: 'Publication impossible : lien de flux manquant. Cliquez sur "Modifier" pour ajouter une URL.' });
+    if (o.refused ?? c.refused) return res.status(400).json({ error: 'Publication impossible : chaîne refusée. Cliquez d’abord sur "Réexaminer".' });
+  }
   Object.assign(c, o); await save(); res.sendStatus(204);
 }));
 app.delete('/api/admin/channels/:id', admin, wrap(async (req, res) => {
