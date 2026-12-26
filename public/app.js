@@ -56,12 +56,21 @@ function render() {
   list = list.filter(c => `${c.name} ${c.country} ${c.category}`.toLowerCase().includes(q) &&
     ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
   $('#grid').innerHTML = list.map(c => `<article class="card">
-    <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${c.logo ? `<img loading="lazy" src="${esc(c.logo)}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
+    <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
     <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
     <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
   </article>`).join('') || `<p>${t('empty')}</p>`;
 }
+// Icône officielle du site pour les chaînes sans logo
+const SITES = { 'France 24': 'france24.com', 'DW ': 'dw.com', 'Al Jazeera': 'aljazeera.com', 'NHK': 'nhk.or.jp' };
+const logoOf = c => {
+  if (c.logo) return c.logo;
+  const key = Object.keys(SITES).find(k => c.name?.startsWith(k));
+  return key ? `https://www.google.com/s2/favicons?domain=${SITES[key]}&sz=128` : '';
+};
+let playSpeed = 0;
 function stop() {
+  playSpeed = 0;
   clearTimeout(timer); hls?.destroy(); hls = null;
   const v = $('#video'); v.pause(); v.removeAttribute('src'); v.load(); $('#live').hidden = true;
 }
@@ -79,6 +88,7 @@ function start() {
   if (isHls && window.Hls?.isSupported()) {
     hls = new Hls({ capLevelToPlayerSize: true, maxBufferLength: 30 });
     hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal) fail(); });
+    hls.on(Hls.Events.FRAG_LOADED, () => { playSpeed = hls.bandwidthEstimate / 1e6; network(); });
     hls.loadSource(url); hls.attachMedia(v);
   } else v.src = url;
   v.play().catch(() => { if (current && !$('#player').hidden) $('#msg').textContent = '▶'; });
@@ -183,6 +193,23 @@ document.addEventListener('click', async e => {
 });
 // Logo introuvable : on garde l'initiale de la chaîne
 $('#grid').addEventListener('error', e => e.target.matches('img') && e.target.remove(), true);
+// Barre de réseau en bas de l'écran
+document.head.insertAdjacentHTML('beforeend', `<style>body{padding-bottom:56px}
+#net{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:10px;align-items:center;justify-content:center;padding:10px;background:#07050df2;border-top:1px solid var(--line);font-size:.8rem}
+#net .bars{display:flex;gap:3px;align-items:flex-end;height:18px}#net i{width:5px;border-radius:2px;background:#ffffff30}#net i.on{background:currentColor}</style>`);
+document.body.insertAdjacentHTML('beforeend', '<div id="net" role="status"></div>');
+function network() {
+  const link = navigator.connection, speed = playSpeed || link?.downlink || 0;
+  const level = !navigator.onLine ? 0 : !speed ? null : speed >= 5 ? 4 : speed >= 2 ? 3 : speed >= 0.8 ? 2 : 1;
+  const names = lang === 'fr' ? ['Hors ligne', 'Faible', 'Moyen', 'Bon', 'Excellent'] : ['Offline', 'Weak', 'Fair', 'Good', 'Excellent'];
+  const color = level === null ? '#aaa' : level <= 1 ? '#f43f5e' : level === 2 ? '#f0c96b' : '#34d399';
+  $('#net').innerHTML = `<span class="bars" style="color:${color}">${[1,2,3,4].map(n => `<i class="${n <= level ? 'on' : ''}" style="height:${n * 25}%"></i>`).join('')}</span>
+    <span>${level === null ? (lang === 'fr' ? 'En ligne' : 'Online') : names[level]}${level && speed ? ` · ${speed.toFixed(1)} Mb/s` : ''}</span>`;
+}
+addEventListener('online', network); addEventListener('offline', network);
+navigator.connection?.addEventListener('change', network);
+$('#lang').addEventListener('click', () => setTimeout(network));
+setInterval(network, 5000); network();
 $('#q').oninput = render;
 ['continent','country','category'].forEach(k => $('#' + k).onchange = render);
 (async () => {
