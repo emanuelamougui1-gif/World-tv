@@ -1,32 +1,215 @@
 <!doctype html>
-<html lang="fr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>WORLD TV</title><link rel="stylesheet" href="style.css?v=12"><link rel="manifest" href="manifest.webmanifest?v=4"><meta name="theme-color" content="#070b1a"><link rel="icon" href="wtv-192.png"><link rel="apple-touch-icon" href="wtv-192.png"></head>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Générateur de catalogue WORLD TV</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#070b1a;color:#f4f7ff;margin:0;padding:16px;max-width:860px;margin-inline:auto}
+    h1{font-size:1.3rem;margin:0 0 10px}
+    .row{display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:12px}
+    @media(min-width:560px){.row{grid-template-columns:2fr 1fr auto auto}}
+    input,select,button,textarea{font:inherit;color:#f4f7ff;background:#0e1530;border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:10px}
+    button{cursor:pointer;font-weight:700;background:#4f7cff;border:0}
+    button.sec{background:#1a2448;border:1px solid rgba(255,255,255,.2)}
+    #log{font-size:.9rem;color:#ffd166;min-height:1.4em;margin:8px 0}
+    textarea{width:100%;box-sizing:border-box;min-height:260px;font-family:monospace;font-size:.82rem}
+    .list{font-size:.85rem;opacity:.9;max-height:200px;overflow:auto;background:#0b1126;padding:10px;border-radius:10px;margin:10px 0}
+  </style>
+</head>
 <body>
-<header><h1><img src="wtv-192.png" alt="" style="width:30px;height:30px;border-radius:8px;vertical-align:middle;margin-right:8px">WORLD TV</h1><button id="lang">EN</button><button id="account"></button></header>
-<section id="player" hidden>
-  <div class="screen"><video id="video" controls playsinline></video><span id="live" hidden>LIVE</span></div>
-  <p id="msg" role="status"></p><h2 id="now"></h2>
-  <button id="retry"></button> <button id="close"></button>
-</section>
-<section class="hero"><div class="orb" aria-hidden="true"><span class="planet"></span><span class="ring r1"><b></b></span><span class="ring r2"><b></b></span></div>
-<p class="fr">La télé du monde, en direct</p><p class="en">World TV, live</p>
-<a class="cta" href="#tabs"><span class="fr">▶ Explorer les chaînes</span><span class="en">▶ Explore channels</span></a>
-<div class="ticker" aria-hidden="true"><div><span>Cameroun</span><span>France</span><span>Japon</span><span>Sénégal</span><span>Brésil</span><span>Qatar</span><span>Allemagne</span><span>Côte d’Ivoire</span><span>Canada</span><span>Inde</span><span>Cameroun</span><span>France</span><span>Japon</span><span>Sénégal</span><span>Brésil</span><span>Qatar</span><span>Allemagne</span><span>Côte d’Ivoire</span><span>Canada</span><span>Inde</span></div></div></section>
-<main>
-  <nav id="tabs"></nav>
-  <div class="filters"><input id="q" type="search"><select id="continent"></select><select id="country"></select><select id="category"></select></div>
-  <div id="grid"></div>
-  <section id="admin" hidden></section>
-</main>
-<dialog id="auth"><form method="dialog">
-  <input id="email" type="email" placeholder="E-mail"><input id="password" type="password" placeholder="Mot de passe / Password">
-  <p id="authMsg"></p>
-  <button type="button" data-auth="login"></button> <button type="button" data-auth="register"></button> <button></button>
-</form></dialog>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-<script src="app.js?v=11"></script>
-<script src="guide.js"></script>
-<script src="install.js?v=5"></script>
-<script src="films.js?v=3"></script>
-</body></html>
+  <h1>🎬 Ajouter des films vérifiés (Internet Archive)</h1>
+  <p>Chaque vidéo (.mp4) et chaque affiche sont testées dans votre navigateur avant d'être ajoutées.</p>
+
+  <div class="row">
+    <select id="cat">
+      <option value="ALL">Toutes les catégories (jusqu'à 500)</option>
+      <option value="Action et aventure">Action et aventure (100)</option>
+      <option value="Science-fiction">Science-fiction (70)</option>
+      <option value="Animation">Animation (70)</option>
+      <option value="Comédie">Comédie (60)</option>
+      <option value="Drame">Drame (50)</option>
+      <option value="Policier et thriller">Policier et thriller (40)</option>
+      <option value="Documentaire">Documentaire (40)</option>
+      <option value="Fantastique">Fantastique (30)</option>
+      <option value="Historique">Historique (20)</option>
+      <option value="Familial">Familial (20)</option>
+    </select>
+    <input id="limit" type="number" min="1" max="500" value="30" title="Nombre max par lancement">
+    <button id="start" type="button">▶ Lancer</button>
+    <button id="stop" type="button" class="sec" disabled>■ Stop</button>
+  </div>
+
+  <div id="log" role="status">Prêt.</div>
+
+  <div class="row" style="grid-template-columns:1fr 1fr">
+    <button id="dlJson" type="button" class="sec">⬇ Télécharger films-catalogue.json</button>
+    <button id="copyJs" type="button" class="sec">📋 Copier pour FILMS (films.js)</button>
+  </div>
+
+  <div id="foundList" class="list"></div>
+  <textarea id="out" readonly></textarea>
+
+<script>
+(() => {
+  const BASE_FILMS = [
+    { titre: 'Big Buck Bunny', genre: 'Animation · 10 min', video: 'https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4', affiche: 'https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg' },
+    { titre: 'Sintel', genre: 'Animation, aventure', video: 'https://archive.org/download/Sintel/sintel-2048-surround.mp4', affiche: 'https://i.ytimg.com/vi/eRsGyueVLvQ/hqdefault.jpg' },
+    { titre: 'Tears of Steel', genre: 'Science-fiction', video: 'https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4', affiche: 'https://i.ytimg.com/vi/R6MlUcmOul8/hqdefault.jpg' },
+    { titre: 'Elephants Dream', genre: 'Animation, science-fiction', video: 'https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4', affiche: 'https://upload.wikimedia.org/wikipedia/commons/e/e8/Elephants_Dream_s5_both.jpg' }
+  ];
+
+  const QUOTAS = [
+    { label: 'Action et aventure', target: 100, query: '(action OR adventure)' },
+    { label: 'Science-fiction', target: 70, query: '("science fiction" OR "sci-fi")' },
+    { label: 'Animation', target: 70, query: '(animation OR cartoon OR animated)' },
+    { label: 'Comédie', target: 60, query: '(comedy OR comédie)' },
+    { label: 'Drame', target: 50, query: '(drama OR drame)' },
+    { label: 'Policier et thriller', target: 40, query: '(thriller OR mystery OR crime OR detective)' },
+    { label: 'Documentaire', target: 40, query: '(documentary OR documentaire)' },
+    { label: 'Fantastique', target: 30, query: '(fantasy OR fantastique)' },
+    { label: 'Historique', target: 20, query: '(history OR historical OR historique)' },
+    { label: 'Familial', target: 20, query: '(family OR familial OR children)' }
+  ];
+
+  const LICENSE_RE = /(creativecommons\.org\/(licenses|publicdomain)|publicdomain)/i;
+  const $ = s => document.querySelector(s);
+  let running = false;
+  let results = [...BASE_FILMS];
+  const seenIds = new Set();
+  const seenTitles = new Set(BASE_FILMS.map(f => f.titre.toLowerCase()));
+
+  function refreshOutput() {
+    $('#out').value = JSON.stringify(results, null, 2);
+  }
+
+  function testImage(url) {
+    return new Promise(resolve => {
+      const img = new Image();
+      const t = setTimeout(() => { img.src = ''; resolve(false); }, 8000);
+      img.onload = () => { clearTimeout(t); resolve(img.naturalWidth > 0); };
+      img.onerror = () => { clearTimeout(t); resolve(false); };
+      img.src = url;
+    });
+  }
+
+  function testVideo(url) {
+    return new Promise(resolve => {
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.muted = true;
+      v.playsInline = true;
+      const done = ok => {
+        clearTimeout(t);
+        v.onloadedmetadata = v.onerror = null;
+        v.removeAttribute('src');
+        v.load();
+        resolve(ok);
+      };
+      const t = setTimeout(() => done(false), 12000);
+      v.onloadedmetadata = () => done(v.videoWidth > 0);
+      v.onerror = () => done(false);
+      v.src = url;
+    });
+  }
+
+  function pickMp4(files = []) {
+    return files
+      .filter(f => typeof f?.name === 'string' && /\.mp4$/i.test(f.name) && Number(f.size || 0) > 2e6 && Number(f.size || 0) < 1.8e9)
+      .sort((a, b) => {
+        const sc = f => (/h\.264|mpeg4/i.test(f.format || '') ? 2 : /512kb/i.test(f.format || '') ? 1 : 0);
+        return sc(b) - sc(a) || Number(a.size || 0) - Number(b.size || 0);
+      })[0] || null;
+  }
+
+  function pickPoster(id, files = []) {
+    const img = files.find(f => typeof f?.name === 'string' && (f.name === '__ia_thumb.jpg' || f.format === 'Thumbnail' || /\.(jpe?g|png|webp)$/i.test(f.name)));
+    return img ? `https://archive.org/download/${id}/${encodeURIComponent(img.name)}` : `https://archive.org/services/img/${id}`;
+  }
+
+  async function run() {
+    running = true;
+    $('#start').disabled = true;
+    $('#stop').disabled = false;
+
+    const chosen = $('#cat').value;
+    const maxNew = Math.max(1, Math.min(500, Number($('#limit').value) || 30));
+    const cats = chosen === 'ALL' ? QUOTAS : QUOTAS.filter(c => c.label === chosen);
+    let totalAdded = 0;
+
+    for (const cat of cats) {
+      if (!running || totalAdded >= maxNew) break;
+      let catAdded = 0;
+
+      for (let page = 1; page <= 6 && running && catAdded < cat.target && totalAdded < maxNew; page++) {
+        $('#log').textContent = `Recherche : ${cat.label} (page ${page})…`;
+        const q = `${cat.query} AND mediatype:movies AND format:MPEG4 AND licenseurl:(*creativecommons* OR *publicdomain*)`;
+        const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(q)}&fl[]=identifier,title,licenseurl&sort[]=downloads+desc&rows=40&page=${page}&output=json`;
+
+        let docs = [];
+        try {
+          const r = await fetch(url);
+          const d = await r.json();
+          docs = d?.response?.docs || [];
+        } catch {
+          break;
+        }
+        if (!docs.length) break;
+
+        for (const doc of docs) {
+          if (!running || catAdded >= cat.target || totalAdded >= maxNew) break;
+          const id = doc.identifier;
+          const title = String(doc.title || '').trim();
+          const lic = String(doc.licenseurl || '').trim();
+          if (!id || !title || seenIds.has(id) || seenTitles.has(title.toLowerCase()) || !LICENSE_RE.test(lic)) continue;
+          seenIds.add(id);
+
+          $('#log').textContent = `Test lecture : ${title}…`;
+          try {
+            const meta = await (await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`)).json();
+            const mp4 = pickMp4(meta?.files);
+            if (!mp4) continue;
+
+            const videoUrl = `https://archive.org/download/${id}/${encodeURIComponent(mp4.name)}`;
+            const posterUrl = pickPoster(id, meta?.files);
+
+            const [okImg, okVid] = await Promise.all([testImage(posterUrl), testVideo(videoUrl)]);
+            if (!okImg || !okVid) continue;
+
+            seenTitles.add(title.toLowerCase());
+            results.push({ titre: title, genre: cat.label, video: videoUrl, affiche: posterUrl });
+            catAdded++;
+            totalAdded++;
+            refreshOutput();
+            $('#foundList').insertAdjacentHTML('afterbegin', `<div>✔ <b>${title}</b> (${cat.label}) — <small>${lic}</small></div>`);
+          } catch {}
+        }
+      }
+    }
+
+    running = false;
+    $('#start').disabled = false;
+    $('#stop').disabled = true;
+    $('#log').textContent = `Terminé : ${results.length} films prêts au total (+${totalAdded} vérifiés).`;
+  }
+
+  $('#start').onclick = run;
+  $('#stop').onclick = () => { running = false; $('#log').textContent = 'Arrêt demandé…'; };
+
+  $('#dlJson').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([$('#out').value], { type: 'application/json' }));
+    a.download = 'films-catalogue.json';
+    a.click();
+  };
+
+  $('#copyJs').onclick = async () => {
+    await navigator.clipboard.writeText(`const FILMS = ${$('#out').value};`);
+    $('#log').textContent = 'Tableau FILMS copié ! Collez-le à la place de const FILMS = [...] dans films.js.';
+  };
+
+  refreshOutput();
+})();
+</script>
+</body>
+</html>
