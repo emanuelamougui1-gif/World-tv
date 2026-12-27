@@ -1,0 +1,26 @@
+[
+  {
+    "titre": "Big Buck Bunny",
+    "genre": "Animation · 10 min",
+    "video": "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4",
+    "affiche": "https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg"
+  },
+  {
+    "titre": "Sintel",
+    "genre": "Animation, aventure",
+    "video": "https://archive.org/download/Sintel/sintel-2048-surround.mp4",
+    "affiche": "https://i.ytimg.com/vi/eRsGyueVLvQ/hqdefault.jpg"
+  },
+  {
+    "titre": "Tears of Steel",
+    "genre": "Science-fiction",
+    "video": "https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4",
+    "affiche": "https://i.ytimg.com/vi/R6MlUcmOul8/hqdefault.jpg"
+  },
+  {
+    "titre": "Elephants Dream",
+    "genre": "Animation, science-fiction",
+    "video": "https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4",
+    "affiche": "https://upload.wikimedia.org/wikipedia/commons/e/e8/Elephants_Dream_s5_both.jpg"
+  }
+]
