@@ -24,6 +24,13 @@
       await prompter.prompt(); prompter = null; box.remove();
     };
   }
+  // Bouton toujours visible dans le navigateur
+  document.querySelector('main').insertAdjacentHTML('afterbegin', '<button id="installTop" type="button">⬇ Installer l’application WORLD TV</button>');
+  document.querySelector('#installTop').onclick = async () => {
+    if (!prompter) return alert('Dans Chrome, touchez le menu ⋮ puis « Ajouter à l’écran d’accueil ». Si l’application est déjà sur votre téléphone, ouvrez son icône.');
+    await prompter.prompt(); prompter = null;
+  };
+  addEventListener('appinstalled', () => document.querySelector('#installTop')?.remove());
   addEventListener('beforeinstallprompt', e => { e.preventDefault(); prompter = e; banner(); });
   addEventListener('appinstalled', () => document.querySelector('#installBox')?.remove());
   setTimeout(banner, 4000);
