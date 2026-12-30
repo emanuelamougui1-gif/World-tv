@@ -6,7 +6,7 @@ let data;
 const app = express(), user = guard(() => data), admin = guard(() => data, true);
 const wrap = f => (req, res, next) => Promise.resolve(f(req, res, next)).catch(next);
 app.set('trust proxy', 1);
-app.use('/api/admin/playlists', express.json({ limit: '600kb' }));
+app.use('/api/admin/playlists', express.json({ limit: '5mb' }));
 app.use(express.json({ limit: '20kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
@@ -39,57 +39,81 @@ app.put('/api/me', user, wrap(async (req, res) => {
   await save(); res.json(pub(req.user));
 }));
 
-app.get('/api/channels', (req, res) => res.json(data.channels.filter(c => c.active).map(({ proof, ...c }) => c)));
+const isHttp = s => {
+  if (typeof s !== 'string' || !/^https?:\/\//i.test(s)) return false;
+  try { const u = new URL(s); return u.protocol === 'http:' || u.protocol === 'https:'; } catch { return false; }
+};
+const validUrl = s => !s || isHttp(s);
+const safeHost = s => { try { return new URL(s).hostname.toLowerCase(); } catch { return ''; } };
+const parseEnvList = v => String(v || '').split(/[,;\n\r]+/).map(x => x.trim()).filter(Boolean);
+const isIptvOrgUrl = url => /(^|\.)iptv-org\.github\.io$/i.test(safeHost(url)) || /iptv-org/i.test(String(url || ''));
+
+app.get('/api/channels', (req, res) =>
+  res.json(data.channels.filter(c => c.active && !c.refused).map(({ proof, ...c }) => c)));
 app.post('/api/channels/:id/view', wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id);
   if (c) { c.views++; await save(); }
   res.sendStatus(204);
 }));
 
-const isHttp = s => typeof s === 'string' && /^https?:\/\//i.test(s);
-const validUrl = s => !s || isHttp(s);
-
 // Vérification des flux : playlist HLS (+ premier segment) ou flux média HTTP/HTTPS
-const get = url => fetch(url, { signal: AbortSignal.timeout(10000), headers: { Origin: 'https://example.com' } });
+const get = url => fetch(url, { signal: AbortSignal.timeout(8000), headers: { Origin: 'https://example.com' } });
 async function check(c) {
-  if (!c.url) { c.status = 'unknown'; c.checkedAt = Date.now(); return; }
+  if (!c.url) { c.status = 'unknown'; c.statusReason = 'Lien de flux manquant.'; c.checkedAt = Date.now(); return; }
+  if (!isHttp(c.url)) { c.status = 'down'; c.statusReason = 'URL invalide (http ou https requis).'; c.checkedAt = Date.now(); return; }
   c.status = 'down';
+  c.statusReason = 'Source inaccessible.';
   try {
     let url = c.url;
     for (let depth = 0; depth < 3; depth++) {
       const r = await get(url);
-      if (!r.ok) break;
+      if (!r.ok) { c.statusReason = `Source inaccessible (HTTP ${r.status}).`; break; }
       const ct = (r.headers.get('content-type') || '').toLowerCase();
       const isPlaylist = ct.includes('mpegurl') || ct.includes('text') || /\.m3u8?(\?|#|$)/i.test(url);
       if (!isPlaylist) {
         c.status = 'ok';
+        c.statusReason = '';
         await r.body?.cancel();
         break;
       }
       if (!r.headers.get('access-control-allow-origin')) {
+        c.statusReason = 'Flux bloqué pour le lecteur web (en-tête CORS absent).';
         await r.body?.cancel();
         break;
       }
       const text = (await r.text()).replace(/^\uFEFF/, '').trimStart();
-      const next = text.split('\n').map(l => l.trim()).find(l => l && !l.startsWith('#'));
-      if (!text.startsWith('#EXTM3U') || !next) break;
+      const next = text.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'));
+      if (!text.startsWith('#EXTM3U') || !next) { c.statusReason = 'Playlist HLS invalide ou vide.'; break; }
       url = new URL(next, r.url || url).href;
       if (text.includes('#EXTINF')) {
         const seg = await get(url);
-        if (seg.ok) c.status = 'ok';
+        if (seg.ok) { c.status = 'ok'; c.statusReason = ''; }
+        else c.statusReason = `Segment vidéo inaccessible (HTTP ${seg.status}).`;
         await seg.body?.cancel();
         break;
       }
     }
-  } catch {}
+  } catch (e) {
+    c.statusReason = e?.name === 'TimeoutError' || e?.name === 'AbortError'
+      ? 'Délai d’attente dépassé (source trop lente ou hors ligne).'
+      : 'Source inaccessible (erreur réseau ou DNS).';
+  }
   c.checkedAt = Date.now();
 }
+
+let checkingAll = false;
 async function checkAll() {
-  for (const c of data.channels.filter(x => x.active)) await check(c);
-  await save();
+  if (checkingAll) return;
+  checkingAll = true;
+  try {
+    const active = data.channels.filter(x => x.active);
+    for (let i = 0; i < active.length; i += 10) {
+      await Promise.allSettled(active.slice(i, i + 10).map(c => check(c)));
+    }
+    await save();
+  } finally { checkingAll = false; }
 }
 
-// Synchronisation IPTV-org, limitée aux chaînes autorisées (variable IPTV_AUTORISEES)
 const CONTINENTS = {
   Afrique: 'dz ao bj bw bf bi cm cv cf td km cg cd ci dj eg gq er sz et ga gm gh gn gw ke ls lr ly mg mw ml mr mu ma mz na ne ng rw st sn sc sl so za ss sd tz tg tn ug zm zw',
   Europe: 'al ad at by be ba bg hr cy cz dk ee fi fr de gr hu is ie it lv li lt lu mt md mc me nl mk no pl pt ro ru sm rs sk si es se ch ua uk va xk',
@@ -101,30 +125,206 @@ const CONTINENTS = {
 const CATEGORIES = { news: 'Actualités', sports: 'Sports', movies: 'Films et divertissement', entertainment: 'Films et divertissement',
   series: 'Films et divertissement', music: 'Musique', documentary: 'Documentaires', kids: 'Enfants', animation: 'Enfants', religious: 'Religion' };
 const regions = new Intl.DisplayNames(['fr'], { type: 'region' });
-const allowed = () => (process.env.IPTV_AUTORISEES || '').split(',').map(x => x.trim()).filter(Boolean);
-const codeOf = id => id.split('@')[0].split('.').pop().toLowerCase();
+const codeOf = id => {
+  const base = String(id || '').split('@')[0];
+  if (!base.includes('.')) return '';
+  const suffix = base.split('.').pop().toLowerCase();
+  return /^[a-z]{2}$/.test(suffix) ? suffix : '';
+};
+const countryName = code => {
+  if (!/^[a-z]{2}$/i.test(code)) return 'Non précisé';
+  const iso = code.toLowerCase() === 'uk' ? 'GB' : code.toUpperCase();
+  try { return regions.of(iso) || 'Non précisé'; } catch { return 'Non précisé'; }
+};
 
-function parseM3U(text) {
+function parseM3U(text, baseUrl = '') {
+  const cleanText = String(text || '').replace(/^\uFEFF/, '');
+  const lines = cleanText.split(/\r?\n/).map(l => l.trim());
+  const isHlsManifest = lines.some(l => /^#EXT-X-(STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE)\b/i.test(l));
+  if (isHlsManifest) return { type: 'hls-stream', entries: [] };
+
   const out = [];
   let item = null;
-  for (const line of text.replace(/^\uFEFF/, '').split('\n').map(l => l.trim())) {
+  for (const line of lines) {
     if (line.startsWith('#EXTINF')) {
       const attr = k => {
-        const m = line.match(new RegExp(k + '=(?:"([^"]*)"|\'([^\']*)\')', 'i'));
-        return m ? (m[1] ?? m[2] ?? '') : '';
+        const m = line.match(new RegExp(k + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s,]+))', 'i'));
+        return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : '';
       };
-      item = { tvgId: attr('tvg-id'), logo: attr('tvg-logo'), group: attr('group-title'),
-        name: line.replace(/^(?:[^",]|"[^"]*")*,/, '').trim(), restricted: /http-(referrer|user-agent)=/i.test(line) };
+      const rawName = line.replace(/^(?:[^",]|"[^"]*"|'[^']*')*,/, '').trim();
+      item = {
+        tvgId: attr('tvg-id'),
+        logo: attr('tvg-logo'),
+        group: attr('group-title'),
+        name: rawName === line ? (attr('tvg-name') || '') : (rawName || attr('tvg-name')),
+        restricted: /http-(referrer|user-agent)=/i.test(line)
+      };
     } else if (item && line.startsWith('#EXTGRP:') && !item.group) {
       item.group = line.slice(8).trim();
     } else if (item && /^#EXTVLCOPT:http-/i.test(line)) {
       item.restricted = true;
     } else if (item && line && !line.startsWith('#')) {
-      out.push({ ...item, url: line });
+      const pipeRestricted = /\|(?:Referer|User-Agent)=/i.test(line);
+      const rawUrl = line.split('|')[0].trim();
+      let resolvedUrl = rawUrl;
+      if (baseUrl && !/^[a-z]+:/i.test(rawUrl)) {
+        try { resolvedUrl = new URL(rawUrl, baseUrl).href; } catch {}
+      }
+      let resolvedLogo = item.logo;
+      if (resolvedLogo && baseUrl && !/^[a-z]+:/i.test(resolvedLogo)) {
+        try { resolvedLogo = new URL(resolvedLogo, baseUrl).href; } catch {}
+      }
+      out.push({
+        ...item,
+        logo: isHttp(resolvedLogo) ? resolvedLogo : '',
+        url: resolvedUrl,
+        urlValid: isHttp(resolvedUrl),
+        restricted: item.restricted || pipeRestricted
+      });
       item = null;
     }
   }
-  return out;
+  return { type: 'playlist', entries: out };
+}
+
+function inspectAllowedConfig() {
+  const ids = [], urls = [], invalid = [];
+  for (const item of parseEnvList(process.env.IPTV_AUTORISEES)) {
+    if (/^https?:\/\//i.test(item)) {
+      if (isHttp(item)) urls.push(item);
+      else invalid.push(`${item} : URL invalide`);
+    } else if (/\s/.test(item) || /\.(m3u8?)$/i.test(item) || /[\\/]/.test(item)) {
+      invalid.push(`${item} : identifiant invalide (utilisez un tvg-id ou une URL http/https complète)`);
+    } else if (/^[a-z]{2}$/i.test(item)) {
+      urls.push(`https://iptv-org.github.io/iptv/countries/${item.toLowerCase()}.m3u`);
+    } else {
+      ids.push(item);
+    }
+  }
+  return { ids, urls, invalid };
+}
+
+const isAllowedId = (tvgId, ids) => {
+  const cleanId = String(tvgId || '').trim();
+  if (!cleanId) return false;
+  const full = cleanId.toLowerCase(), base = full.split('@')[0];
+  return ids.some(x => {
+    const xl = String(x || '').trim().toLowerCase();
+    return xl === full || (!xl.includes('@') && xl === base) || (!full.includes('@') && xl.split('@')[0] === base);
+  });
+};
+
+let catalogue = { at: 0, list: [] };
+async function loadCatalogue() {
+  if (Date.now() - catalogue.at < 24 * 3600e3 && catalogue.list.length) return catalogue.list;
+  const r = await fetch('https://iptv-org.github.io/iptv/index.m3u', { signal: AbortSignal.timeout(60000) });
+  if (!r.ok) throw new Error('Catalogue IPTV-org inaccessible : HTTP ' + r.status);
+  const seen = new Map();
+  const parsed = parseM3U(await r.text(), 'https://iptv-org.github.io/iptv/index.m3u');
+  for (const e of parsed.entries) {
+    if (!e.tvgId || !e.urlValid || e.restricted) continue;
+    const prev = seen.get(e.tvgId);
+    if (!prev || (e.url.startsWith('https://') && !prev.url.startsWith('https://')))
+      seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200) || e.tvgId, group: e.group, url: e.url, logo: e.logo });
+  }
+  catalogue = { at: Date.now(), list: [...seen.values()] };
+  return catalogue.list;
+}
+
+const MAX_REMOTE_M3U_BYTES = 25 * 1024 * 1024;
+async function loadPlaylistPayload({ url = '', content = '', name = '' }) {
+  let text = String(content || '');
+  if (url) {
+    if (!isHttp(url)) throw new Error('URL invalide : lien http:// ou https:// obligatoire.');
+    let r;
+    try {
+      r = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    } catch (e) {
+      throw new Error(e?.name === 'TimeoutError' || e?.name === 'AbortError'
+        ? 'Dépôt inaccessible : délai d’attente dépassé.'
+        : 'Dépôt inaccessible : erreur réseau ou domaine introuvable.');
+    }
+    if (!r.ok) throw new Error(`Dépôt inaccessible : HTTP ${r.status}.`);
+    text = await r.text();
+  }
+  text = text.replace(/^\uFEFF/, '');
+  const maxLen = url ? MAX_REMOTE_M3U_BYTES : 4 * 1024 * 1024;
+  if (text.length > maxLen) throw new Error(`Playlist trop volumineuse (${Math.round(maxLen / 1048576)} Mo maximum).`);
+  if (!text.trimStart().startsWith('#EXTM3U')) throw new Error('Format M3U/M3U8 invalide : en-tête #EXTM3U manquant.');
+
+  const parsed = parseM3U(text, url);
+  let entries = parsed.entries;
+  if (parsed.type === 'hls-stream') {
+    if (!url) throw new Error('Ce fichier .m3u8 est un flux vidéo unique. Collez son lien http/https dans le champ URL.');
+    const fallbackName = name || safeHost(url) || 'Flux HLS';
+    entries = [{ tvgId: '', logo: '', group: '', name: fallbackName, url, urlValid: true, restricted: false }];
+  }
+  if (!entries.length) throw new Error('Aucune chaîne détectée dans ce dépôt.');
+  return { type: parsed.type, entries };
+}
+
+function synchronizeEntries(entries, { source = 'm3u', playlistId = '', active = true } = {}) {
+  const stats = { total: entries.length, valid: 0, added: 0, updated: 0, activated: 0, duplicates: 0, skipped: 0, reasons: [] };
+  const addReason = msg => { if (stats.reasons.length < 15 && !stats.reasons.includes(msg)) stats.reasons.push(msg); };
+  const byUrl = new Map(), byTvgId = new Map();
+  for (const c of data.channels) {
+    if (c.url) byUrl.set(c.url, c);
+    if (c.tvgId) byTvgId.set(c.tvgId, c);
+  }
+
+  for (const e of entries) {
+    if (!e.urlValid) { stats.skipped++; addReason(`${e.name || 'Chaîne'} : URL invalide ou non HTTP/HTTPS.`); continue; }
+    if (e.restricted) { stats.skipped++; addReason(`${e.name || e.url} : flux restreint par en-têtes HTTP.`); continue; }
+    stats.valid++;
+
+    const old = byUrl.get(e.url) || (e.tvgId ? byTvgId.get(e.tvgId) : null);
+    if (old) {
+      let changed = false;
+      if (e.tvgId && old.tvgId === e.tvgId && old.url !== e.url) {
+        byUrl.delete(old.url);
+        old.url = e.url;
+        old.sourceUrl = e.url;
+        old.status = 'unknown';
+        old.statusReason = '';
+        byUrl.set(e.url, old);
+        stats.updated++;
+        changed = true;
+      }
+      if (active && !old.active && !old.refused) {
+        old.active = true;
+        stats.activated++;
+        changed = true;
+      }
+      if (!changed) stats.duplicates++;
+      continue;
+    }
+
+    const code = codeOf(e.tvgId);
+    const continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
+    const ch = {
+      id: randomUUID(),
+      tvgId: e.tvgId || '',
+      source,
+      sourceUrl: e.url,
+      ...(playlistId ? { playlistId } : {}),
+      name: (e.name || 'Sans nom').slice(0, 200),
+      url: e.url,
+      logo: e.logo || '',
+      country: countryName(code),
+      continent,
+      category: CATEGORIES[(e.group || '').split(';')[0].toLowerCase()] || 'Culture',
+      active,
+      status: 'unknown',
+      statusReason: '',
+      views: 0,
+      createdAt: Date.now()
+    };
+    data.channels.push(ch);
+    byUrl.set(ch.url, ch);
+    if (ch.tvgId) byTvgId.set(ch.tvgId, ch);
+    stats.added++;
+  }
+  return stats;
 }
 
 let syncing = false;
@@ -133,38 +333,72 @@ async function syncIPTV() {
   syncing = true;
   const stats = { startedAt: Date.now(), found: 0, added: 0, updated: 0, duplicates: 0, skipped: 0, deactivated: 0, errors: [] };
   try {
-    const list = allowed(), isAllowed = id => list.includes(id) || list.includes(id.split('@')[0]);
+    const cfg = inspectAllowedConfig();
+    stats.errors.push(...cfg.invalid);
+
     const entries = [];
-    for (const code of new Set(list.map(codeOf))) {
+    const countryCodes = new Set();
+    const fallbackIds = [];
+    for (const id of cfg.ids) {
+      const code = codeOf(id);
+      if (code) countryCodes.add(code);
+      else fallbackIds.push(id);
+    }
+
+    for (const code of countryCodes) {
       try {
-        if (!/^[a-z]{2}$/.test(code)) throw new Error('identifiant invalide');
         const r = await fetch(`https://iptv-org.github.io/iptv/countries/${code}.m3u`, { signal: AbortSignal.timeout(20000) });
+        if (r.status === 404) {
+          for (const id of cfg.ids) if (codeOf(id) === code) fallbackIds.push(id);
+          continue;
+        }
         if (!r.ok) throw new Error('HTTP ' + r.status);
-        entries.push(...parseM3U(await r.text()).filter(e => isAllowed(e.tvgId)));
-      } catch (e) { stats.errors.push(`${code} : ${e.message}`); }
+        const parsed = parseM3U(await r.text(), `https://iptv-org.github.io/iptv/countries/${code}.m3u`);
+        entries.push(...parsed.entries.filter(e => isAllowedId(e.tvgId, cfg.ids)));
+      } catch (e) { stats.errors.push(`Pays ${code} : ${e.message}`); }
     }
-    stats.found = entries.length;
-    data.ignored ||= [];
-    for (const e of entries) {
-      if (!isHttp(e.url) || e.restricted || data.ignored.includes(e.tvgId)) { stats.skipped++; continue; }
-      const old = data.channels.find(c => c.tvgId === e.tvgId || c.url === e.url);
-      if (old) {
-        if (old.source === 'iptv-org' && old.tvgId === e.tvgId && old.url === old.sourceUrl && old.url !== e.url) {
-          Object.assign(old, { url: e.url, sourceUrl: e.url, status: 'unknown', active: false });
-          stats.updated++;
-        } else stats.duplicates++;
-        continue;
-      }
-      const code = codeOf(e.tvgId), iso = code === 'uk' ? 'GB' : code.toUpperCase();
-      data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'iptv-org', sourceUrl: e.url, countryCode: iso,
-        name: e.name.slice(0, 200), url: e.url, logo: isHttp(e.logo) ? e.logo : '',
-        country: regions.of(iso), continent: Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '',
-        category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
-        active: false, status: 'unknown', views: 0, createdAt: Date.now() });
-      stats.added++;
+
+    if (fallbackIds.length) {
+      try {
+        const cat = await loadCatalogue();
+        for (const e of cat) {
+          if (isAllowedId(e.tvgId, fallbackIds)) entries.push({ ...e, urlValid: isHttp(e.url), restricted: false });
+        }
+      } catch (e) { stats.errors.push(`Catalogue global IPTV-org : ${e.message}`); }
     }
-    for (const c of data.channels)
-      if (c.source === 'iptv-org' && c.active && !isAllowed(c.tvgId)) { c.active = false; stats.deactivated++; }
+
+    for (const plUrl of cfg.urls) {
+      try {
+        const { entries: plEntries } = await loadPlaylistPayload({ url: plUrl });
+        entries.push(...plEntries);
+      } catch (e) { stats.errors.push(`${plUrl} : ${e.message}`); }
+    }
+
+    for (const pl of (data.playlists || []).filter(p => p.url)) {
+      try {
+        const { entries: plEntries } = await loadPlaylistPayload({ url: pl.url, name: pl.name });
+        const s = synchronizeEntries(plEntries, { source: isIptvOrgUrl(pl.url) ? 'iptv-org' : 'm3u', playlistId: pl.id, active: true });
+        pl.lastSyncAt = Date.now();
+        pl.total = plEntries.length;
+        stats.found += s.total;
+        stats.added += s.added;
+        stats.updated += s.updated;
+        stats.duplicates += s.duplicates;
+        stats.skipped += s.skipped;
+      } catch (e) { stats.errors.push(`${pl.name} : ${e.message}`); }
+    }
+
+    if (entries.length) {
+      data.ignored ||= [];
+      const filtered = entries.filter(e => !(e.tvgId && data.ignored.includes(e.tvgId)));
+      const s = synchronizeEntries(filtered, { source: 'iptv-org', active: false });
+      stats.found += entries.length;
+      stats.added += s.added;
+      stats.updated += s.updated;
+      stats.duplicates += s.duplicates;
+      stats.skipped += s.skipped + (entries.length - filtered.length);
+    }
+
     stats.finishedAt = Date.now();
     data.syncStats = stats;
     await save();
@@ -172,84 +406,109 @@ async function syncIPTV() {
   } finally { syncing = false; }
 }
 
-// Administration
+// Administration IPTV & Catalogue
 app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => {
   if (syncing) return res.status(409).json({ error: 'Synchronisation déjà en cours.' });
   res.json(await syncIPTV());
 }));
-app.get('/api/admin/iptv/stats', admin, (req, res) => res.json({ syncing, authorized: allowed(), last: data.syncStats || null,
-  imported: data.channels.filter(c => c.source === 'iptv-org').length }));
+app.get('/api/admin/iptv/stats', admin, (req, res) => {
+  const cfg = inspectAllowedConfig();
+  res.json({
+    syncing,
+    authorized: [...cfg.ids, ...cfg.urls],
+    invalidConfig: cfg.invalid,
+    last: data.syncStats || null,
+    imported: data.channels.filter(c => c.source === 'iptv-org').length
+  });
+});
 
-// Catalogue IPTV-org : conserve les liens HTTP/HTTPS compatibles pour les chaînes retenues
-let catalogue = { at: 0, list: [] };
-async function loadCatalogue() {
-  if (Date.now() - catalogue.at < 24 * 3600e3) return catalogue.list;
-  const r = await fetch('https://iptv-org.github.io/iptv/index.m3u', { signal: AbortSignal.timeout(60000) });
-  if (!r.ok) throw new Error('Catalogue inaccessible : HTTP ' + r.status);
-  const seen = new Map();
-  for (const e of parseM3U(await r.text())) {
-    if (!e.tvgId || !isHttp(e.url) || e.restricted) continue;
-    const prev = seen.get(e.tvgId);
-    if (!prev || (e.url.startsWith('https://') && !prev.url.startsWith('https://')))
-      seen.set(e.tvgId, { tvgId: e.tvgId, name: e.name.slice(0, 200), group: e.group, url: e.url, logo: isHttp(e.logo) ? e.logo : '' });
-  }
-  catalogue = { at: Date.now(), list: [...seen.values()] };
-  return catalogue.list;
-}
 app.get('/api/admin/catalogue', admin, wrap(async (req, res) => {
-  const q = String(req.query.q || '').toLowerCase(), list = await loadCatalogue();
+  const q = String(req.query.q || '').toLowerCase().trim(), list = await loadCatalogue();
   const found = list.filter(e => q.length === 2 ? codeOf(e.tvgId) === q : e.name.toLowerCase().includes(q));
   res.json({ total: list.length, found: found.length, items: found.slice(0, 50) });
 }));
 app.post('/api/admin/catalogue', admin, wrap(async (req, res) => {
   const e = (await loadCatalogue()).find(x => x.tvgId === req.body.tvgId);
-  if (!e) return res.status(404).json({ error: 'Chaîne introuvable.' });
+  if (!e) return res.status(404).json({ error: 'Chaîne introuvable dans le catalogue IPTV-org.' });
   if (data.channels.some(c => c.tvgId === e.tvgId || c.url === e.url)) return res.status(409).json({ error: 'Déjà dans votre liste.' });
   const code = codeOf(e.tvgId), continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
-  data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', url: e.url, name: e.name, logo: e.logo,
-    country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
-    category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture', active: false, status: 'unknown', views: 0, createdAt: Date.now() });
+  data.channels.push({
+    id: randomUUID(), tvgId: e.tvgId, source: 'iptv-org', sourceUrl: e.url, url: e.url, name: e.name, logo: e.logo,
+    country: countryName(code), continent,
+    category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
+    active: req.body.active !== false, status: 'unknown', statusReason: '', views: 0, createdAt: Date.now()
+  });
   await save(); res.sendStatus(201);
 }));
 
-// Playlists M3U / M3U8 : import direct sans exiger d'e-mail par chaîne
-const MAX_PAR_PLAYLIST = 200;
+// Localisation et synchronisation directe des dépôts / playlists M3U & M3U8
 app.get('/api/admin/playlists', admin, (req, res) => res.json(data.playlists || []));
-app.post('/api/admin/playlists', admin, wrap(async (req, res) => {
-  const fail = m => res.status(400).json({ error: m });
-  const name = String(req.body.name || '').trim().slice(0, 80), url = String(req.body.url || '').trim();
-  const active = req.body.active !== false;
-  let text = String(req.body.content || '');
-  if (!name) return fail('Donnez un nom à la playlist.');
-  if (/iptv-org/i.test(url)) return fail('Le catalogue public IPTV-org n’est pas accepté : les droits ne sont pas établis.');
-  if (url) {
-    if (!isHttp(url)) return fail('Lien http ou https obligatoire.');
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
-      if (!r.ok) return fail('Lien inaccessible : HTTP ' + r.status);
-      text = await r.text();
-    } catch { return fail('Lien inaccessible ou trop lent.'); }
-  }
-  text = text.replace(/^\uFEFF/, '');
-  if (text.length > 500000 || !text.trimStart().startsWith('#EXTM3U')) return fail('Fichier M3U invalide ou trop gros.');
-  const entries = parseM3U(text);
-  if (entries.length > MAX_PAR_PLAYLIST) return fail(`Maximum ${MAX_PAR_PLAYLIST} chaînes par playlist.`);
-  const playlist = { id: randomUUID(), name, createdAt: Date.now() }, stats = { added: 0, duplicates: 0, skipped: 0 };
+
+app.post('/api/admin/playlists/inspect', admin, wrap(async (req, res) => {
+  const url = String(req.body.url || '').trim();
+  const content = String(req.body.content || '');
+  if (!url && !content.trim()) return res.status(400).json({ error: 'Fournissez un lien http/https ou un fichier .m3u / .m3u8.' });
+
+  const { type, entries } = await loadPlaylistPayload({ url, content });
+  const byUrl = new Set(data.channels.map(c => c.url).filter(Boolean));
+  const byTvgId = new Set(data.channels.map(c => c.tvgId).filter(Boolean));
+  let valid = 0, newCount = 0, existing = 0, skipped = 0;
   for (const e of entries) {
-    if (!isHttp(e.url) || e.restricted) { stats.skipped++; continue; }
-    if (data.channels.some(c => c.url === e.url || (e.tvgId && c.tvgId === e.tvgId))) { stats.duplicates++; continue; }
-    const code = e.tvgId ? codeOf(e.tvgId) : '';
-    const continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
-    data.channels.push({ id: randomUUID(), tvgId: e.tvgId, source: 'm3u', playlistId: playlist.id,
-      name: e.name.slice(0, 200) || 'Sans nom', url: e.url, logo: isHttp(e.logo) ? e.logo : '',
-      country: continent ? regions.of(code === 'uk' ? 'GB' : code.toUpperCase()) : 'Non précisé', continent,
-      category: CATEGORIES[e.group.split(';')[0].toLowerCase()] || 'Culture',
-      active, status: 'unknown', views: 0, createdAt: Date.now() });
-    stats.added++;
+    if (!e.urlValid || e.restricted) { skipped++; continue; }
+    valid++;
+    if (byUrl.has(e.url) || (e.tvgId && byTvgId.has(e.tvgId))) existing++;
+    else newCount++;
   }
-  (data.playlists ||= []).push(playlist);
-  await save(); res.json(stats);
+  res.json({ type, total: entries.length, valid, newCount, existing, skipped });
 }));
+
+app.post('/api/admin/playlists', admin, wrap(async (req, res) => {
+  const url = String(req.body.url || '').trim();
+  const content = String(req.body.content || '');
+  const wantActive = req.body.active !== false;
+  if (!url && !content.trim()) return res.status(400).json({ error: 'Fournissez un lien http/https ou un fichier .m3u / .m3u8.' });
+
+  const autoName = url
+    ? (decodeURIComponent(new URL(url).pathname.split('/').pop() || '') || safeHost(url))
+    : 'Playlist M3U';
+  const name = (String(req.body.name || '').trim() || autoName).slice(0, 80);
+
+  const { entries } = await loadPlaylistPayload({ url, content, name });
+  let playlist = url ? (data.playlists || []).find(p => p.url === url) : null;
+  if (!playlist) {
+    playlist = { id: randomUUID(), name, url: url || '', createdAt: Date.now() };
+    (data.playlists ||= []).push(playlist);
+  }
+  playlist.lastSyncAt = Date.now();
+  playlist.total = entries.length;
+
+  const stats = synchronizeEntries(entries, {
+    source: isIptvOrgUrl(url) ? 'iptv-org' : 'm3u',
+    playlistId: playlist.id,
+    active: wantActive
+  });
+
+  await save();
+  res.json({ ...stats, playlistName: playlist.name });
+}));
+
+app.post('/api/admin/playlists/:id/sync', admin, wrap(async (req, res) => {
+  const playlist = (data.playlists || []).find(p => p.id === req.params.id);
+  if (!playlist) return res.sendStatus(404);
+  if (!playlist.url) return res.status(400).json({ error: 'Cette playlist provient d’un fichier local et ne possède pas d’URL à resynchroniser.' });
+
+  const { entries } = await loadPlaylistPayload({ url: playlist.url, name: playlist.name });
+  playlist.lastSyncAt = Date.now();
+  playlist.total = entries.length;
+  const stats = synchronizeEntries(entries, {
+    source: isIptvOrgUrl(playlist.url) ? 'iptv-org' : 'm3u',
+    playlistId: playlist.id,
+    active: true
+  });
+  await save();
+  res.json(stats);
+}));
+
 app.delete('/api/admin/playlists/:id', admin, wrap(async (req, res) => {
   data.playlists = (data.playlists || []).filter(p => p.id !== req.params.id);
   data.channels = data.channels.filter(c => c.playlistId !== req.params.id);
@@ -268,14 +527,14 @@ const clean = b => {
 app.post('/api/admin/channels', admin, wrap(async (req, res) => {
   const c = clean(req.body);
   if (!c.name || !c.url || !validUrl(c.url) || !validUrl(c.logo)) return res.status(400).json({ error: 'Nom et lien http/https obligatoires.' });
-  data.channels.push({ id: randomUUID(), logo: '', active: true, status: 'unknown', views: 0, createdAt: Date.now(), ...c });
+  data.channels.push({ id: randomUUID(), logo: '', active: true, status: 'unknown', statusReason: '', views: 0, createdAt: Date.now(), ...c });
   await save(); res.sendStatus(201);
 }));
 app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id), o = clean(req.body);
   if (!c) return res.sendStatus(404);
   if (!validUrl(o.url) || !validUrl(o.logo)) return res.status(400).json({ error: 'Liens http ou https seulement.' });
-  if (o.url && o.url !== c.url) c.status = 'unknown';
+  if (o.url && o.url !== c.url) { c.status = 'unknown'; c.statusReason = ''; }
   if (o.refused) Object.assign(o, { active: false });
   if (o.active === true) {
     if (!(o.url ?? c.url)) return res.status(400).json({ error: 'Publication impossible : lien de flux manquant. Cliquez sur "Modifier" pour ajouter une URL.' });
@@ -292,14 +551,18 @@ app.delete('/api/admin/channels/:id', admin, wrap(async (req, res) => {
 app.post('/api/admin/channels/:id/check', admin, wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id);
   if (!c) return res.sendStatus(404);
-  await check(c); await save(); res.json({ status: c.status });
+  await check(c); await save(); res.json({ status: c.status, statusReason: c.statusReason || '' });
 }));
 app.get('/api/admin/users', admin, (req, res) => res.json(data.users.map(u => ({ id: u.id, email: u.email, role: u.role }))));
 app.delete('/api/admin/users/:id', admin, wrap(async (req, res) => {
   data.users = data.users.filter(u => u.id !== req.params.id || u.role === 'admin');
   await save(); res.sendStatus(204);
 }));
-app.use((err, req, res, next) => { console.error(err); res.status(err.status || 500).json({ error: 'Erreur du serveur.' }); });
+app.use((err, req, res, next) => {
+  console.error(err);
+  const status = err.status || (err.message && !err.stack?.includes('TypeError') ? 400 : 500);
+  res.status(status).json({ error: err.type === 'entity.too.large' ? 'Fichier trop volumineux pour le serveur.' : (err.message || 'Erreur du serveur.') });
+});
 
 (async () => {
   if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET manquant');
