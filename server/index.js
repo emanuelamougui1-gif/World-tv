@@ -99,11 +99,11 @@ app.post('/api/channels/browse', (req, res) => {
   if (continent) list = list.filter(c => c.continent === continent);
   if (country) list = list.filter(c => c.country === country);
   if (category) list = list.filter(c => c.category === category);
-  if (nq) list = list.filter(c => plain(c.name).startsWith(nq));
+  if (nq) list = list.filter(c => plain(c.name).includes(nq));
 
   if (tab === 'pop') list.sort((a, b) => b.views - a.views);
   else if (tab === 'recent') list.sort((a, b) => b.createdAt - a.createdAt);
-  else if (nq) list.sort((a, b) => a.name.localeCompare(b.name));
+  else if (nq) list.sort((a, b) => plain(b.name).startsWith(nq) - plain(a.name).startsWith(nq) || a.name.localeCompare(b.name));
 
   const items = list.slice(off, off + max).map(stripProof);
   res.json({ total: list.length, offset: off, hasMore: off + items.length < list.length, items });
@@ -123,50 +123,89 @@ app.post('/api/channels/:id/view', (req, res) => {
   res.sendStatus(204);
 });
 
-// Vérification des flux : playlist HLS (+ premier segment) ou flux média HTTP/HTTPS
-const get = url => fetch(url, { signal: AbortSignal.timeout(6000), headers: { Origin: 'https://example.com' } });
-async function check(c) {
-  if (!c.url) { c.status = 'unknown'; c.statusReason = 'Lien de flux manquant.'; c.checkedAt = Date.now(); return; }
-  if (!isHttp(c.url)) { c.status = 'down'; c.statusReason = 'URL invalide (http ou https requis).'; c.checkedAt = Date.now(); return; }
+// Vérification et diagnostic des flux (respecte CORS, géo-restrictions et DRM)
+const get = (url, origin = 'https://example.com') =>
+  fetch(url, { signal: AbortSignal.timeout(6000), headers: { Origin: origin } });
+
+const hasDrmTag = text => /#EXT-X-(?:SESSION-)?KEY:[^\n]*(?:SAMPLE-AES|streamingkeydelivery|edef8ba9|playready)/i.test(text);
+
+async function check(c, origin = 'https://example.com') {
+  if (!c.url) { c.status = 'unknown'; c.statusReason = 'Lien de flux manquant.'; c.checkedAt = Date.now(); return { ok: false, kind: 'invalid', reason: c.statusReason, isHls: false, contentType: '' }; }
+  if (!isHttp(c.url)) { c.status = 'down'; c.statusReason = 'URL invalide (http ou https requis).'; c.checkedAt = Date.now(); return { ok: false, kind: 'invalid', reason: c.statusReason, isHls: false, contentType: '' }; }
   c.status = 'down';
   c.statusReason = 'Source inaccessible.';
+  let kind = 'network', isHls = false, contentType = '';
   try {
     let url = c.url;
     for (let depth = 0; depth < 3; depth++) {
-      const r = await get(url);
-      if (!r.ok) { c.statusReason = `Source inaccessible (HTTP ${r.status}).`; break; }
-      const ct = (r.headers.get('content-type') || '').toLowerCase();
-      const isPlaylist = ct.includes('mpegurl') || ct.includes('text') || /\.m3u8?(\?|#|$)/i.test(url);
-      if (!isPlaylist) {
-        c.status = 'ok';
-        c.statusReason = '';
+      const r = await get(url, origin);
+      if (!r.ok) {
+        if (r.status === 401 || r.status === 403) { kind = 'denied'; c.statusReason = `Accès refusé par le fournisseur (HTTP ${r.status}).`; }
+        else if (r.status === 451) { kind = 'geo'; c.statusReason = 'Contenu soumis à une restriction géographique (HTTP 451).'; }
+        else if (r.status === 404 || r.status === 410) { kind = 'expired'; c.statusReason = `Flux expiré ou introuvable (HTTP ${r.status}).`; }
+        else { kind = 'network'; c.statusReason = `Source inaccessible (HTTP ${r.status}).`; }
         await r.body?.cancel();
         break;
       }
-      if (!r.headers.get('access-control-allow-origin')) {
-        c.statusReason = 'Flux bloqué pour le lecteur web (en-tête CORS absent).';
+      contentType = (r.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('text/html')) {
+        kind = 'format'; c.statusReason = 'Le lien renvoie une page web et non un flux vidéo.';
+        await r.body?.cancel(); break;
+      }
+      if (contentType.includes('dash+xml') || /\.mpd(\?|#|$)/i.test(url)) {
+        kind = 'format'; c.statusReason = 'Format MPEG-DASH (.mpd) non pris en charge.';
+        await r.body?.cancel(); break;
+      }
+      const isPlaylist = contentType.includes('mpegurl') || contentType.includes('text/plain') || /\.m3u8?(\?|#|$)/i.test(url);
+      if (!isPlaylist) {
+        c.status = 'ok'; c.statusReason = ''; kind = 'ok';
         await r.body?.cancel();
         break;
+      }
+      isHls = true;
+      const acao = r.headers.get('access-control-allow-origin');
+      if (!acao) {
+        kind = 'cors'; c.statusReason = 'Flux bloqué par CORS (Access-Control-Allow-Origin absent).';
+        await r.body?.cancel(); break;
       }
       const text = (await r.text()).replace(/^\uFEFF/, '').trimStart();
+      if (!text.startsWith('#EXTM3U')) {
+        kind = 'format'; c.statusReason = 'Manifeste HLS invalide (#EXTM3U absent).'; break;
+      }
+      if (hasDrmTag(text)) {
+        kind = 'drm'; c.statusReason = 'Flux protégé par DRM (lecture impossible sans licence DRM autorisée).'; break;
+      }
       const next = text.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'));
-      if (!text.startsWith('#EXTM3U') || !next) { c.statusReason = 'Playlist HLS invalide ou vide.'; break; }
+      if (!next) { kind = 'format'; c.statusReason = 'Playlist HLS vide.'; break; }
       url = new URL(next, r.url || url).href;
       if (text.includes('#EXTINF')) {
-        const seg = await get(url);
-        if (seg.ok) { c.status = 'ok'; c.statusReason = ''; }
-        else c.statusReason = `Segment vidéo inaccessible (HTTP ${seg.status}).`;
+        const seg = await get(url, origin);
+        if (seg.ok) { c.status = 'ok'; c.statusReason = ''; kind = 'ok'; }
+        else if (seg.status === 403 || seg.status === 451) { kind = 'denied'; c.statusReason = `Segment vidéo refusé (HTTP ${seg.status}).`; }
+        else if (seg.status === 404 || seg.status === 410) { kind = 'expired'; c.statusReason = `Segment vidéo expiré (HTTP ${seg.status}).`; }
+        else { kind = 'network'; c.statusReason = `Segment vidéo inaccessible (HTTP ${seg.status}).`; }
         await seg.body?.cancel();
         break;
       }
     }
   } catch (e) {
+    kind = 'network';
     c.statusReason = e?.name === 'TimeoutError' || e?.name === 'AbortError'
       ? 'Délai d’attente dépassé (source trop lente ou hors ligne).'
       : 'Source inaccessible (erreur réseau ou DNS).';
   }
   c.checkedAt = Date.now();
+  return { ok: c.status === 'ok', status: c.status, kind, reason: c.statusReason || '', isHls, contentType };
 }
+
+app.post('/api/channels/:id/diagnose', wrap(async (req, res) => {
+  const c = data.channels.find(x => x.id === req.params.id && x.active && !x.refused);
+  if (!c) return res.sendStatus(404);
+  const prevStatus = c.status;
+  const result = await check(c, req.headers.origin || 'https://example.com');
+  if (c.status !== prevStatus || !result.ok) scheduleSave(15000);
+  res.json(result);
+}));
 
 // Vérification progressive : max 80 chaînes par cycle (priorité aux non vérifiées et aux plus anciennes)
 let checkingAll = false;
@@ -499,7 +538,9 @@ app.get('/api/admin/channels', admin, (req, res) => {
   if (req.query.paged !== '1') return res.json(data.channels);
   const q = plain(String(req.query.q || '').trim());
   const off = Math.max(0, Number(req.query.offset) || 0), lim = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
-  const filtered = q ? data.channels.filter(c => plain(c.name).startsWith(q)) : data.channels;
+  const filtered = q
+    ? data.channels.filter(c => plain(c.name).includes(q)).sort((a, b) => plain(b.name).startsWith(q) - plain(a.name).startsWith(q))
+    : data.channels;
   const down = data.channels.filter(c => c.status === 'down').length;
   const items = filtered.slice(off, off + lim);
   res.json({ totalAll: data.channels.length, down, total: filtered.length, offset: off, hasMore: off + items.length < filtered.length, items });
