@@ -8,7 +8,9 @@ const CONT = ['Afrique','Europe','Amérique','Asie','Moyen-Orient','Océanie'];
 const CATS = ['Actualités','Sports','Films et divertissement','Musique','Documentaires','Enfants','Culture','Religion'];
 const read = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } };
 let lang = localStorage.getItem('lang') || 'fr', token = localStorage.getItem('token'), me = null;
-let channels = [], tab = 'all', favorites = read('favorites'), history = read('history');
+let channels = [], homeData = { total: 0, countries: [], star: null, shelves: [] };
+let browseList = [], browseTotal = 0, browseHasMore = false, renderToken = 0, searchTimer, adminTimer;
+let tab = 'all', favorites = read('favorites'), history = read('history');
 let hls, current, tries = 0, timer;
 const t = k => T[lang][k];
 
@@ -29,6 +31,11 @@ const options = (el, label, values) => {
   el.value = old;
   showPick(el);
 };
+function remember(items) {
+  const map = new Map(channels.map(c => [c.id, c]));
+  for (const c of items) if (c?.id) map.set(c.id, c);
+  channels = [...map.values()];
+}
 function ui() {
   document.documentElement.lang = lang;
   $('#lang').textContent = lang === 'fr' ? 'EN' : 'FR';
@@ -40,41 +47,51 @@ function ui() {
   const tabs = ['all','pop','recent','fav','hist', ...(me?.role === 'admin' ? ['admin'] : [])];
   $('#tabs').innerHTML = tabs.map(k => `<button data-tab="${k}" class="${k === tab ? 'on' : ''}">${t(k)}</button>`).join('');
   options($('#continent'), t('continent'), CONT);
-  options($('#country'), t('country'), [...new Set(channels.map(c => c.country))].sort());
+  options($('#country'), t('country'), homeData.countries || []);
   options($('#category'), t('category'), CATS);
   render();
 }
-function render() {
+const cardHtml = c => `<article class="card">
+  <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
+  <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
+  <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
+</article>`;
+
+async function render(append = false) {
   $('#admin').hidden = tab !== 'admin';
   $('#grid').hidden = $('.filters').hidden = tab === 'admin';
   if (tab === 'admin') return adminView();
-  let list = [...channels];
-  if (tab === 'pop') list.sort((a, b) => b.views - a.views);
-  if (tab === 'recent') list.sort((a, b) => b.createdAt - a.createdAt);
-  if (tab === 'fav') list = list.filter(c => favorites.includes(c.id));
-  if (tab === 'hist') list = history.map(id => channels.find(c => c.id === id)).filter(Boolean);
-  const q = $('#q').value.toLowerCase();
-  if (q) list.sort((a, b) => a.name.localeCompare(b.name));
-  list = list.filter(c => startsWithQ(c.name, q) &&
-    ['continent','country','category'].every(k => !$('#' + k).value || c[k] === $('#' + k).value));
-  const card = c => `<article class="card">
-    <div class="logo"><span class="ph">${esc((c.name || '?')[0])}</span>${logoOf(c) ? `<img loading="lazy" src="${esc(logoOf(c))}" alt="${esc(c.name)}">` : ''}${c.status === 'ok' ? `<b class="badge">${lang === 'fr' ? 'EN DIRECT' : 'LIVE'}</b>` : ''}</div>
-    <strong>${esc(c.name)}</strong><small>${esc(c.country)}, ${esc(c.category)}<br>${t(c.status === 'down' ? 'bad' : c.status)}</small>
-    <div class="row"><button data-play="${c.id}">${t('watch')}</button><button data-fav="${c.id}" aria-label="${t('fav')}">${favorites.includes(c.id) ? '★' : '☆'}</button></div>
-  </article>`;
-  const row = (title, items) => `<section class="shelf"><h2>${title}</h2><div class="rail">${items.map(card).join('')}</div></section>`;
-  const home = tab === 'all' && !q && ['continent','country','category'].every(k => !$('#' + k).value);
-  let html = '';
-  if (home && list.length) {
-    const star = [...list].sort((x, y) => (y.status === 'ok') - (x.status === 'ok') || y.views - x.views)[0];
-    html = `<div class="star"><small>${lang === 'fr' ? 'À LA UNE' : 'FEATURED'}</small><h2>${esc(star.name)}</h2>
-      <p>${esc(star.country)} · ${esc(star.category)}</p><button data-play="${star.id}">${t('watch')}</button></div>` +
-      [...new Set([...CATS, ...list.map(c => c.category)])].map(k => [k, list.filter(c => c.category === k)])
-        .filter(([, items]) => items.length).map(([k, items]) => row(esc(k), items)).join('');
-  } else if (list.length) html = row(t(tab), list);
-  $('#grid').innerHTML = html || `<p>${t('empty')}</p>`;
+
+  const q = $('#q').value.trim(), continent = $('#continent').value, country = $('#country').value, category = $('#category').value;
+  const home = tab === 'all' && !q && !continent && !country && !category;
+
+  if (home) {
+    const { star, shelves } = homeData;
+    if (!star && !shelves.length) { $('#grid').innerHTML = `<p>${t('empty')}</p>`; return; }
+    const row = s => `<section class="shelf"><h2>${esc(s.category)} <small>(${s.total})</small></h2><div class="rail">${s.items.map(cardHtml).join('')}${s.total > s.items.length ? `<button class="card" data-seecat="${esc(s.category)}">${lang === 'fr' ? 'Voir les ' + s.total + ' chaînes →' : 'See all ' + s.total + ' →'}</button>` : ''}</div></section>`;
+    $('#grid').innerHTML = `<div class="star"><small>${lang === 'fr' ? 'À LA UNE' : 'FEATURED'}</small><h2>${esc(star.name)}</h2>
+      <p>${esc(star.country)} · ${esc(star.category)}</p><button data-play="${star.id}">${t('watch')}</button></div>` + shelves.map(row).join('');
+    return;
+  }
+
+  const tok = ++renderToken;
+  if (!append) { browseList = []; $('#grid').innerHTML = `<p>${t('loading')}</p>`; }
+  try {
+    const ids = tab === 'fav' ? favorites : tab === 'hist' ? history : null;
+    if (ids && !ids.length) { $('#grid').innerHTML = `<p>${t('empty')}</p>`; return; }
+    const res = await api('/channels/browse', 'POST', {
+      tab, q, continent, country, category, ids, offset: browseList.length, limit: 60
+    });
+    if (tok !== renderToken) return;
+    browseList = append ? [...browseList, ...res.items] : res.items;
+    browseTotal = res.total; browseHasMore = res.hasMore;
+    remember(res.items);
+    if (!browseList.length) { $('#grid').innerHTML = `<p>${t('empty')}</p>`; return; }
+    $('#grid').innerHTML = `<section class="shelf"><h2>${esc(t(tab))} (${browseList.length} / ${browseTotal})</h2><div class="rail">${browseList.map(cardHtml).join('')}</div></section>` +
+      (browseHasMore ? `<button data-moregrid="1">${lang === 'fr' ? `Afficher plus (${browseTotal - browseList.length} restantes)` : `Show more (${browseTotal - browseList.length} left)`}</button>` : '');
+  } catch (e) { if (tok === renderToken) $('#grid').textContent = e.message; }
 }
-// Icône officielle du site pour les chaînes sans logo
+
 const SITES = { 'France 24': 'france24.com', 'DW ': 'dw.com', 'Al Jazeera': 'aljazeera.com', 'NHK': 'nhk.or.jp' };
 const logoOf = c => {
   if (c.logo) return c.logo;
@@ -111,49 +128,53 @@ $('#video').onerror = () => { if (!hls && $('#video').getAttribute('src')) fail(
 $('#retry').onclick = () => { tries = 0; start(); };
 $('#close').onclick = () => { current = null; stop(); $('#player').hidden = true; };
 
-let adminShowAll = false;
-function renderAdminChannels(list, q = '') {
+let adminChannels = [], adminTotal = 0, adminHasMore = false;
+function adminCardsHtml(list) {
   const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
-  const filtered = q.trim() ? list.filter(c => startsWithQ(c.name, q)) : list;
-  const shown = adminShowAll || filtered.length <= 300 ? filtered : filtered.slice(0, 300);
-  const cards = shown.map(c => `
+  return list.map(c => `
     <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label>
     <small>${c.source ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}${c.statusReason ? ' (' + esc(c.statusReason) + ')' : ''}</small>
-    <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('');
-  const more = filtered.length > shown.length
-    ? `<button data-showall="1">Afficher toutes les chaînes (${filtered.length})</button>`
-    : '';
-  return cards + more;
+    <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+    (adminHasMore ? `<button data-moreadmin="1">Afficher plus (${adminChannels.length} / ${adminTotal})</button>` : '');
+}
+
+async function loadAdminChannels(append = false) {
+  const q = ($('#adminQ')?.value || '').trim();
+  const offset = append ? adminChannels.length : 0;
+  const r = await api(`/admin/channels?paged=1&offset=${offset}&limit=50&q=${encodeURIComponent(q)}`);
+  adminChannels = append ? [...adminChannels, ...r.items] : r.items;
+  adminTotal = r.total; adminHasMore = r.hasMore;
+  $('#admin').list = adminChannels;
+  if ($('#adminList')) {
+    $('#adminList').innerHTML = adminCardsHtml(adminChannels);
+    $('#picked').textContent = 0;
+  }
+  return r;
 }
 
 async function inspectPlaylist() {
   const scan = $('#plScan');
   if (!scan) return;
-  const file = $('#plFile')?.files[0];
-  const url = ($('#plUrl')?.value || '').trim();
+  const file = $('#plFile')?.files[0], url = ($('#plUrl')?.value || '').trim();
   if (!file && !url) { scan.textContent = ''; return; }
   if (file && file.size > 4000000) { scan.textContent = 'Fichier trop gros (4 Mo maximum).'; return; }
   scan.textContent = 'Localisation des chaînes du dépôt…';
   try {
-    const r = await api('/admin/playlists/inspect', 'POST', {
-      url: file ? '' : url,
-      content: file ? await file.text() : ''
-    });
-    if (!$('#plName').value.trim()) {
-      $('#plName').value = file ? file.name.replace(/\.(m3u8?)$/i, '') : (url.split('/').pop()?.split('?')[0] || '');
-    }
-    scan.textContent = `${r.total} chaîne(s) localisée(s) dans ce dépôt · ${r.newCount} nouvelle(s) · ${r.existing} déjà présente(s)${r.skipped ? ` · ${r.skipped} ignorée(s)` : ''}.`;
-  } catch (e) {
-    scan.textContent = 'Erreur : ' + e.message;
-  }
+    const r = await api('/admin/playlists/inspect', 'POST', { url: file ? '' : url, content: file ? await file.text() : '' });
+    if (!$('#plName').value.trim()) $('#plName').value = file ? file.name.replace(/\.(m3u8?)$/i, '') : (url.split('/').pop()?.split('?')[0] || '');
+    scan.textContent = `${r.total} chaîne(s) localisée(s) · ${r.newCount} nouvelle(s) · ${r.existing} déjà présente(s)${r.skipped ? ` · ${r.skipped} ignorée(s)` : ''}.`;
+  } catch (e) { scan.textContent = 'Erreur : ' + e.message; }
 }
 
 async function adminView() {
   try {
-    const [list, users, iptv, lists] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats'), api('/admin/playlists')]);
+    const [chRes, users, iptv, lists] = await Promise.all([
+      api('/admin/channels?paged=1&offset=0&limit=50'), api('/admin/users'), api('/admin/iptv/stats'), api('/admin/playlists')
+    ]);
+    adminChannels = chRes.items; adminTotal = chRes.total; adminHasMore = chRes.hasMore;
     const last = iptv.last;
     const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
-      <small>Chaînes / dépôts configurés : ${iptv.authorized.length}<br>Importées : ${iptv.imported} · Total catalogue : ${list.length} · Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
+      <small>Chaînes / dépôts configurés : ${iptv.authorized.length}<br>Importées : ${iptv.imported} · Total catalogue : ${chRes.totalAll} · Indisponibles : ${chRes.down}<br>
       ${last ? `Trouvées : ${last.found ?? 0} · Nouvelles : ${last.added} · Mises à jour : ${last.updated ?? 0} · Doublons : ${last.duplicates} · Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
       ${iptv.invalidConfig?.length ? '<br>Configuration invalide : ' + esc(iptv.invalidConfig.join(' | ')) : ''}
       ${last?.errors?.length ? '<br>Erreurs : ' + esc(last.errors.join(' | ')) : ''}</small>
@@ -165,25 +186,30 @@ async function adminView() {
       <small id="plScan"></small>
       <label><input id="plActive" type="checkbox" checked> Publier et activer directement toutes les chaînes localisées</label>
       <div class="row"><button data-inspect="1">Localiser les chaînes</button><button data-import="1">Synchroniser et importer tout</button></div>
-      ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) ${p.url ? `<button data-syncplaylist="${p.id}">Resynchroniser</button>` : ''} <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
+      ${lists.map(p => `<div class="row">${esc(p.name)} (${p.count ?? 0}) ${p.url ? `<button data-syncplaylist="${p.id}">Resynchroniser</button>` : ''} <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     $('#admin').innerHTML = panel + importer + explorer +
-      `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom">
+      `<input id="adminQ" type="search" placeholder="Rechercher par début de nom (${chRes.totalAll} chaînes)">
       <div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label>
       <div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div>
       <button data-edit="">+ Ajouter une chaîne</button>
-      <div id="adminList">${renderAdminChannels(list)}</div>` +
+      <div id="adminList">${adminCardsHtml(adminChannels)}</div>` +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
-    $('#admin').list = list;
+    $('#admin').list = adminChannels;
   } catch (e) { $('#admin').textContent = e.message; }
 }
 
-async function refresh() { channels = await api('/channels'); ui(); }
+async function refresh() {
+  homeData = await api('/channels/home');
+  const homeItems = [...(homeData.star ? [homeData.star] : []), ...homeData.shelves.flatMap(s => s.items)];
+  remember(homeItems);
+  ui();
+}
 
 async function adminAction(d) {
   if (d.bulk) { await bulk(d.bulk); return refresh(); }
-  if (d.showall) { adminShowAll = true; $('#adminList').innerHTML = renderAdminChannels($('#admin').list || [], $('#adminQ')?.value || ''); return; }
+  if (d.moreadmin) { await loadAdminChannels(true); return; }
   const list = $('#admin').list || [];
   if (d.sync) await api('/admin/iptv/sync', 'POST');
   else if (d.inspect) { await inspectPlaylist(); return; }
@@ -217,10 +243,8 @@ async function adminAction(d) {
     if (file && file.size > 4000000) throw new Error('Fichier trop gros (4 Mo maximum).');
     $('#plScan').textContent = 'Synchronisation et importation en cours…';
     const r = await api('/admin/playlists', 'POST', {
-      name: $('#plName').value,
-      url: file ? '' : $('#plUrl').value,
-      content: file ? await file.text() : '',
-      active: $('#plActive') ? $('#plActive').checked : true
+      name: $('#plName').value, url: file ? '' : $('#plUrl').value,
+      content: file ? await file.text() : '', active: $('#plActive') ? $('#plActive').checked : true
     });
     alert(`Synchronisation terminée (${r.playlistName}) : ${r.total} chaîne(s) localisée(s).\nAjoutées : ${r.added}\nActivées : ${r.activated}\nMises à jour : ${r.updated}\nDoublons : ${r.duplicates}\nIgnorées : ${r.skipped}`);
   } else if (d.syncplaylist) {
@@ -243,10 +267,12 @@ document.addEventListener('click', async e => {
   const d = b.dataset;
   try {
     if (d.tab) { tab = d.tab; ui(); }
+    else if (d.seecat) { $('#category').value = d.seecat; showPick($('#category')); render(); }
+    else if (d.moregrid) { await render(true); }
     else if (d.play) {
-      const found = channels.find(c => c.id === d.play);
+      const found = channels.find(c => c.id === d.play) || await api('/channels/' + encodeURIComponent(d.play));
       if (!found) return;
-      current = found; tries = 0;
+      remember([found]); current = found; tries = 0;
       history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
       if (!window.open('?watch=' + encodeURIComponent(current.id), '_blank')) showPlayer();
       api(`/channels/${current.id}/view`, 'POST').catch(() => {});
@@ -316,24 +342,10 @@ async function bulk(action) {
   }
   alert(`Traitées : ${done}. Ignorées : ${skipped}.`);
 }
-function startsWithQ(name, q) {
-  const plain = x => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-  return plain(name).startsWith(plain(q.trim()));
-}
 $('#admin').addEventListener('input', e => {
   if (e.target.id !== 'adminQ') return;
-  const list = $('#admin').list || [];
-  if (list.length > 300) {
-    $('#adminList').innerHTML = renderAdminChannels(list, e.target.value);
-    $('#picked').textContent = 0;
-    return;
-  }
-  document.querySelectorAll('.pick').forEach(x => {
-    const c = list.find(y => y.id === x.value), card = x.closest('.card');
-    card.hidden = !startsWithQ(c.name, e.target.value);
-    if (card.hidden) x.checked = false;
-  });
-  $('#picked').textContent = document.querySelectorAll('.pick:checked').length;
+  clearTimeout(adminTimer);
+  adminTimer = setTimeout(() => loadAdminChannels(false).catch(console.error), 250);
 });
 function showPick(el) {
   let b = el.previousElementSibling;
@@ -356,13 +368,14 @@ function openSheet(el) {
   };
   sheet.showModal();
 }
-$('#q').oninput = render;
-['continent','country','category'].forEach(k => $('#' + k).onchange = render);
+$('#q').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => render(), 220); };
+['continent','country','category'].forEach(k => $('#' + k).onchange = () => render());
 (async () => {
   ui();
   if (token) try { session(await api('/me')); } catch { token = null; localStorage.removeItem('token'); }
   try { await refresh(); } catch (e) { $('#grid').textContent = e.message; }
-  if (watchId && (current = channels.find(c => c.id === watchId))) {
-    $('main').hidden = true; $('#net').hidden = true; showPlayer();
+  if (watchId) {
+    current = channels.find(c => c.id === watchId) || await api('/channels/' + encodeURIComponent(watchId)).catch(() => null);
+    if (current) { $('main').hidden = true; $('#net').hidden = true; showPlayer(); }
   }
 })();
