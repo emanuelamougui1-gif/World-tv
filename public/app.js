@@ -9,7 +9,7 @@ const CATS = ['Actualités','Sports','Films et divertissement','Musique','Docume
 const read = k => { try { return JSON.parse(localStorage.getItem(k)) || []; } catch { return []; } };
 let lang = localStorage.getItem('lang') || 'fr', token = localStorage.getItem('token'), me = null;
 let channels = [], tab = 'all', favorites = read('favorites'), history = read('history');
-let hls, current, tries = 0, timer;
+let hls, current, tries = 0, timer, lastImportReport = null;
 const t = k => T[lang][k];
 
 async function api(url, method = 'GET', body) {
@@ -115,24 +115,42 @@ async function adminView() {
   try {
     const [list, users, iptv, lists] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats'), api('/admin/playlists')]);
     const last = iptv.last;
-    const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
-      <small>Chaînes autorisées : ${iptv.authorized.length}<br>Importées : ${iptv.imported}<br>Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
-      ${last ? `Nouvelles : ${last.added}<br>Doublons : ${last.duplicates}<br>Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
-      ${last?.errors.length ? '<br>Erreurs : ' + esc(last.errors.join(', ')) : ''}
-      ${iptv.authorized.length ? '' : '<br>Ajoutez IPTV_AUTORISEES sur Render pour importer des chaînes.'}</small>
-      <div class="row"><button data-sync="1">Synchroniser IPTV</button></div></div>`;
+    const panel = `<div class="card"><strong>Synchronisation IPTV &amp; Droits autorisés</strong>
+      <small>Chaînes autorisées (total : ${iptv.authorized.length}, Render : ${iptv.envAuthorized.length}, Admin : ${iptv.customAuthorized.length})<br>
+      Domaines autorisés : ${iptv.authorizedDomains.length ? esc(iptv.authorizedDomains.join(', ')) : 'aucun'}<br>
+      Importées IPTV-org : ${iptv.imported} · Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
+      ${last ? `Trouvées : ${last.found ?? 0} · Nouvelles : ${last.added} · MàJ : ${last.updated ?? 0} · Doublons : ${last.duplicates} · Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
+      ${last?.errors?.length ? '<br>Erreurs : ' + esc(last.errors.join(' | ')) : ''}
+      ${iptv.authorized.length || iptv.authorizedDomains.length ? '' : '<br>Ajoutez des tvg-id (ex. France24.fr) ou domaines autorisés ci-dessous (ou via IPTV_AUTORISEES / IPTV_DOMAINES_AUTORISES sur Render).'}</small>
+      <input id="authChannels" placeholder="tvg-id autorisés séparés par des virgules (ex. France24.fr, DWEnglish.de)" value="${esc((iptv.customAuthorized || []).join(', '))}">
+      <input id="authDomains" placeholder="Domaines diffuseurs autorisés (ex. france24.com, akamaized.net)" value="${esc((iptv.customDomains || []).join(', '))}">
+      <div class="row"><button data-saverules="1">Enregistrer les autorisations</button><button data-sync="1">Synchroniser IPTV</button></div></div>`;
+
+    const reportHtml = lastImportReport ? `<small><strong>Dernier import :</strong> Ajoutées : ${lastImportReport.added} · Doublons : ${lastImportReport.duplicates} · Ignorées : ${lastImportReport.skipped} (Invalides : ${lastImportReport.invalid || 0}, Droits non vérifiés : ${lastImportReport.unauthorized || 0})${lastImportReport.details?.length ? '<br>' + lastImportReport.details.map(esc).join('<br>') : ''}</small>` : '';
+
     const importer = `<div class="card"><strong>Importer une playlist M3U / M3U8</strong>
-      <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien http ou https de la playlist">
+      <input id="plName" placeholder="Nom de la playlist">
+      <select id="plSourceType">
+        <option value="auto">Détection automatique (IPTV-org filtré / source autorisée)</option>
+        <option value="personal">Playlist personnelle (droits d’usage établis)</option>
+        <option value="provider">Fournisseur autorisé (preuve obligatoire)</option>
+        <option value="iptv-org">Catalogue IPTV-org (vérification individuelle des droits)</option>
+      </select>
+      <input id="plProof" placeholder="Nom du fournisseur ou référence d’autorisation (obligatoire pour fournisseur)">
+      <input id="plUrl" type="url" placeholder="Lien http ou https de la playlist (.m3u / .m3u8)">
       <input id="plFile" type="file" accept=".m3u,.m3u8">
-      <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes importées</label>
+      <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes autorisées</label>
       <button data-import="1">Importer</button>
+      ${reportHtml}
       ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
+
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
-      <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
+      <input id="catQ" placeholder="Code pays (cm, fr) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
+
     const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
     $('#admin').innerHTML = panel + importer + explorer + `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom"><div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label><div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div><button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
-      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
-      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}${c.statusReason ? ' (' + esc(c.statusReason) + ')' : ''}${c.proof ? '<br>Droits : ' + esc(c.proof) : (c.source ? '<br>Droits : non vérifiés' : '')}</small>
+      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
     $('#admin').list = list;
   } catch (e) { $('#admin').textContent = e.message; }
@@ -141,33 +159,57 @@ async function refresh() { channels = await api('/channels'); ui(); }
 async function adminAction(d) {
   if (d.bulk) { await bulk(d.bulk); return refresh(); }
   const list = $('#admin').list || [];
-  if (d.sync) await api('/admin/iptv/sync', 'POST');
-  else if ('edit' in d) {
+  if (d.saverules) {
+    await api('/admin/iptv/rules', 'PUT', { channels: $('#authChannels').value, domains: $('#authDomains').value });
+    alert('Règles d’autorisation enregistrées.');
+  } else if (d.sync) {
+    const r = await api('/admin/iptv/sync', 'POST');
+    alert(`Synchronisation terminée. Ajoutées : ${r.added}, MàJ : ${r.updated}, Doublons : ${r.duplicates}, Ignorées : ${r.skipped}${r.errors?.length ? '\nErreurs :\n- ' + r.errors.join('\n- ') : ''}`);
+  } else if ('edit' in d) {
     const c = list.find(x => x.id === d.edit) || {}, body = {};
-    for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (http ou https)'],['logo','Lien du logo (http ou https, facultatif)']]) {
+    for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (http ou https)'],['logo','Lien du logo (http ou https, facultatif)'],['proof','Preuve / référence des droits (obligatoire pour source importée)']]) {
       const v = prompt(label, c[k] || '');
       if (v === null) return;
       body[k] = v;
     }
     await api('/admin/channels' + (c.id ? '/' + c.id : ''), c.id ? 'PUT' : 'POST', body);
-  } else if (d.check) await api(`/admin/channels/${d.check}/check`, 'POST');
-  else if (d.refuse || d.reopen) await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
-  else if (d.catalogue) {
+  } else if (d.check) {
+    const r = await api(`/admin/channels/${d.check}/check`, 'POST');
+    if (r.status === 'down' && r.reason) alert(`Chaîne indisponible : ${r.reason}`);
+  } else if (d.refuse || d.reopen) {
+    await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
+  } else if (d.catalogue) {
     $('#catList').textContent = 'Chargement…';
     const r = await api('/admin/catalogue?q=' + encodeURIComponent($('#catQ').value));
     $('#catList').innerHTML = `<small>${r.found} résultat(s) sur ${r.total}, 50 affichés au maximum</small>` +
-      r.items.map(e => `<div class="row">${esc(e.name)} <button data-retain="${esc(e.tvgId)}">Retenir</button></div>`).join('');
+      r.items.map(e => `<div class="row">${esc(e.name)} <small>(${esc(e.tvgId)} · ${e.authorized ? 'Droits vérifiés' : 'Autorisation requise'})</small> <button data-retain="${esc(e.tvgId)}" data-authorized="${e.authorized ? '1' : '0'}">Retenir</button></div>`).join('');
     return;
-  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Chaîne ajoutée avec son lien de flux. Cliquez sur « Activer » dans la liste pour la publier.'); }
-  else if (d.toggle) {
+  } else if (d.retain) {
+    let proof = '';
+    if (d.authorized !== '1') {
+      const p = prompt(`Les droits de « ${d.retain} » ne sont pas encore dans IPTV_AUTORISEES ni dans les domaines autorisés.\nIndiquez la preuve ou référence d’autorisation pour la retenir (ou annulez) :`, '');
+      if (!p || !p.trim()) return;
+      proof = p.trim();
+    }
+    await api('/admin/catalogue', 'POST', { tvgId: d.retain, proof });
+    alert('Chaîne ajoutée avec vérification des droits. Cliquez sur « Activer » dans la liste pour la publier.');
+  } else if (d.toggle) {
     const c = list.find(x => x.id === d.toggle);
     if (!c) return;
     await api('/admin/channels/' + c.id, 'PUT', { active: !c.active });
   } else if (d.import) {
     const file = $('#plFile').files[0];
-    if (file && file.size > 500000) throw new Error('Fichier trop gros (500 Ko maximum).');
-    const r = await api('/admin/playlists', 'POST', { name: $('#plName').value, url: file ? '' : $('#plUrl').value, content: file ? await file.text() : '', active: $('#plActive') ? $('#plActive').checked : true });
-    alert(`Ajoutées : ${r.added}. Doublons : ${r.duplicates}. Ignorées : ${r.skipped}.`);
+    if (file && file.size > 1500000) throw new Error('Fichier trop gros (1,5 Mo maximum).');
+    const r = await api('/admin/playlists', 'POST', {
+      name: $('#plName').value,
+      sourceType: $('#plSourceType').value,
+      proof: $('#plProof').value,
+      url: file ? '' : $('#plUrl').value,
+      content: file ? await file.text() : '',
+      active: $('#plActive') ? $('#plActive').checked : true
+    });
+    lastImportReport = r;
+    alert(`Ajoutées : ${r.added}. Doublons : ${r.duplicates}. Ignorées : ${r.skipped} (Invalides : ${r.invalid || 0}, Droits non vérifiés : ${r.unauthorized || 0}).`);
   } else if (d.delplaylist && confirm('Supprimer cette playlist et ses chaînes ?')) await api('/admin/playlists/' + d.delplaylist, 'DELETE');
   else if (d.del && confirm('Supprimer cette chaîne ?')) await api('/admin/channels/' + d.del, 'DELETE');
   else if (d.deluser && confirm('Supprimer cet utilisateur ?')) await api('/admin/users/' + d.deluser, 'DELETE');
