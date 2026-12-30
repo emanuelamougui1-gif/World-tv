@@ -111,37 +111,82 @@ $('#video').onerror = () => { if (!hls && $('#video').getAttribute('src')) fail(
 $('#retry').onclick = () => { tries = 0; start(); };
 $('#close').onclick = () => { current = null; stop(); $('#player').hidden = true; };
 
+let adminShowAll = false;
+function renderAdminChannels(list, q = '') {
+  const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
+  const filtered = q.trim() ? list.filter(c => startsWithQ(c.name, q)) : list;
+  const shown = adminShowAll || filtered.length <= 300 ? filtered : filtered.slice(0, 300);
+  const cards = shown.map(c => `
+    <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label>
+    <small>${c.source ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}${c.statusReason ? ' (' + esc(c.statusReason) + ')' : ''}</small>
+    <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('');
+  const more = filtered.length > shown.length
+    ? `<button data-showall="1">Afficher toutes les chaînes (${filtered.length})</button>`
+    : '';
+  return cards + more;
+}
+
+async function inspectPlaylist() {
+  const scan = $('#plScan');
+  if (!scan) return;
+  const file = $('#plFile')?.files[0];
+  const url = ($('#plUrl')?.value || '').trim();
+  if (!file && !url) { scan.textContent = ''; return; }
+  if (file && file.size > 4000000) { scan.textContent = 'Fichier trop gros (4 Mo maximum).'; return; }
+  scan.textContent = 'Localisation des chaînes du dépôt…';
+  try {
+    const r = await api('/admin/playlists/inspect', 'POST', {
+      url: file ? '' : url,
+      content: file ? await file.text() : ''
+    });
+    if (!$('#plName').value.trim()) {
+      $('#plName').value = file ? file.name.replace(/\.(m3u8?)$/i, '') : (url.split('/').pop()?.split('?')[0] || '');
+    }
+    scan.textContent = `${r.total} chaîne(s) localisée(s) dans ce dépôt · ${r.newCount} nouvelle(s) · ${r.existing} déjà présente(s)${r.skipped ? ` · ${r.skipped} ignorée(s)` : ''}.`;
+  } catch (e) {
+    scan.textContent = 'Erreur : ' + e.message;
+  }
+}
+
 async function adminView() {
   try {
     const [list, users, iptv, lists] = await Promise.all([api('/admin/channels'), api('/admin/users'), api('/admin/iptv/stats'), api('/admin/playlists')]);
     const last = iptv.last;
     const panel = `<div class="card"><strong>Synchronisation IPTV</strong>
-      <small>Chaînes autorisées : ${iptv.authorized.length}<br>Importées : ${iptv.imported}<br>Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
-      ${last ? `Nouvelles : ${last.added}<br>Doublons : ${last.duplicates}<br>Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
-      ${last?.errors.length ? '<br>Erreurs : ' + esc(last.errors.join(', ')) : ''}
-      ${iptv.authorized.length ? '' : '<br>Ajoutez IPTV_AUTORISEES sur Render pour importer des chaînes.'}</small>
+      <small>Chaînes / dépôts configurés : ${iptv.authorized.length}<br>Importées : ${iptv.imported} · Total catalogue : ${list.length} · Indisponibles : ${list.filter(c => c.status === 'down').length}<br>
+      ${last ? `Trouvées : ${last.found ?? 0} · Nouvelles : ${last.added} · Mises à jour : ${last.updated ?? 0} · Doublons : ${last.duplicates} · Ignorées : ${last.skipped}<br>Dernière : ${new Date(last.startedAt).toLocaleString('fr-FR')}` : 'Aucune synchronisation.'}
+      ${iptv.invalidConfig?.length ? '<br>Configuration invalide : ' + esc(iptv.invalidConfig.join(' | ')) : ''}
+      ${last?.errors?.length ? '<br>Erreurs : ' + esc(last.errors.join(' | ')) : ''}</small>
       <div class="row"><button data-sync="1">Synchroniser IPTV</button></div></div>`;
-    const importer = `<div class="card"><strong>Importer une playlist M3U / M3U8</strong>
-      <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien http ou https de la playlist">
+    const importer = `<div class="card"><strong>Importer et synchroniser un dépôt M3U / M3U8</strong>
+      <input id="plUrl" type="url" placeholder="Lien http ou https du dépôt / playlist (.m3u ou .m3u8)">
       <input id="plFile" type="file" accept=".m3u,.m3u8">
-      <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes importées</label>
-      <button data-import="1">Importer</button>
-      ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
+      <input id="plName" placeholder="Nom de la playlist (facultatif : rempli automatiquement)">
+      <small id="plScan"></small>
+      <label><input id="plActive" type="checkbox" checked> Publier et activer directement toutes les chaînes localisées</label>
+      <div class="row"><button data-inspect="1">Localiser les chaînes</button><button data-import="1">Synchroniser et importer tout</button></div>
+      ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) ${p.url ? `<button data-syncplaylist="${p.id}">Resynchroniser</button>` : ''} <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
-    const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
-    $('#admin').innerHTML = panel + importer + explorer + `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom"><div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label><div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div><button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
-      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
-      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+    $('#admin').innerHTML = panel + importer + explorer +
+      `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom">
+      <div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label>
+      <div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div>
+      <button data-edit="">+ Ajouter une chaîne</button>
+      <div id="adminList">${renderAdminChannels(list)}</div>` +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
     $('#admin').list = list;
   } catch (e) { $('#admin').textContent = e.message; }
 }
+
 async function refresh() { channels = await api('/channels'); ui(); }
+
 async function adminAction(d) {
   if (d.bulk) { await bulk(d.bulk); return refresh(); }
+  if (d.showall) { adminShowAll = true; $('#adminList').innerHTML = renderAdminChannels($('#admin').list || [], $('#adminQ')?.value || ''); return; }
   const list = $('#admin').list || [];
   if (d.sync) await api('/admin/iptv/sync', 'POST');
+  else if (d.inspect) { await inspectPlaylist(); return; }
   else if ('edit' in d) {
     const c = list.find(x => x.id === d.edit) || {}, body = {};
     for (const [k, label] of [['name','Nom'],['country','Pays'],['continent','Continent : ' + CONT.join(', ')],['category','Catégorie : ' + CATS.join(', ')],['url','Lien du flux (http ou https)'],['logo','Lien du logo (http ou https, facultatif)']]) {
@@ -150,29 +195,43 @@ async function adminAction(d) {
       body[k] = v;
     }
     await api('/admin/channels' + (c.id ? '/' + c.id : ''), c.id ? 'PUT' : 'POST', body);
-  } else if (d.check) await api(`/admin/channels/${d.check}/check`, 'POST');
-  else if (d.refuse || d.reopen) await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
+  } else if (d.check) {
+    const r = await api(`/admin/channels/${d.check}/check`, 'POST');
+    if (r.status === 'down' && r.statusReason) alert('Chaîne indisponible : ' + r.statusReason);
+  } else if (d.refuse || d.reopen) await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
   else if (d.catalogue) {
     $('#catList').textContent = 'Chargement…';
     const r = await api('/admin/catalogue?q=' + encodeURIComponent($('#catQ').value));
     $('#catList').innerHTML = `<small>${r.found} résultat(s) sur ${r.total}, 50 affichés au maximum</small>` +
       r.items.map(e => `<div class="row">${esc(e.name)} <button data-retain="${esc(e.tvgId)}">Retenir</button></div>`).join('');
     return;
-  } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Chaîne ajoutée avec son lien de flux. Cliquez sur « Activer » dans la liste pour la publier.'); }
-  else if (d.toggle) {
+  } else if (d.retain) {
+    await api('/admin/catalogue', 'POST', { tvgId: d.retain, active: true });
+    alert('Chaîne ajoutée et activée.');
+  } else if (d.toggle) {
     const c = list.find(x => x.id === d.toggle);
     if (!c) return;
     await api('/admin/channels/' + c.id, 'PUT', { active: !c.active });
   } else if (d.import) {
     const file = $('#plFile').files[0];
-    if (file && file.size > 500000) throw new Error('Fichier trop gros (500 Ko maximum).');
-    const r = await api('/admin/playlists', 'POST', { name: $('#plName').value, url: file ? '' : $('#plUrl').value, content: file ? await file.text() : '', active: $('#plActive') ? $('#plActive').checked : true });
-    alert(`Ajoutées : ${r.added}. Doublons : ${r.duplicates}. Ignorées : ${r.skipped}.`);
+    if (file && file.size > 4000000) throw new Error('Fichier trop gros (4 Mo maximum).');
+    $('#plScan').textContent = 'Synchronisation et importation en cours…';
+    const r = await api('/admin/playlists', 'POST', {
+      name: $('#plName').value,
+      url: file ? '' : $('#plUrl').value,
+      content: file ? await file.text() : '',
+      active: $('#plActive') ? $('#plActive').checked : true
+    });
+    alert(`Synchronisation terminée (${r.playlistName}) : ${r.total} chaîne(s) localisée(s).\nAjoutées : ${r.added}\nActivées : ${r.activated}\nMises à jour : ${r.updated}\nDoublons : ${r.duplicates}\nIgnorées : ${r.skipped}`);
+  } else if (d.syncplaylist) {
+    const r = await api('/admin/playlists/' + d.syncplaylist + '/sync', 'POST');
+    alert(`Resynchronisation terminée : ${r.total} chaîne(s) localisée(s).\nAjoutées : ${r.added} · Mises à jour : ${r.updated} · Activées : ${r.activated} · Doublons : ${r.duplicates} · Ignorées : ${r.skipped}`);
   } else if (d.delplaylist && confirm('Supprimer cette playlist et ses chaînes ?')) await api('/admin/playlists/' + d.delplaylist, 'DELETE');
   else if (d.del && confirm('Supprimer cette chaîne ?')) await api('/admin/channels/' + d.del, 'DELETE');
   else if (d.deluser && confirm('Supprimer cet utilisateur ?')) await api('/admin/users/' + d.deluser, 'DELETE');
   await refresh();
 }
+
 function session(user) {
   me = user;
   favorites = [...new Set([...user.favorites, ...favorites])];
@@ -189,7 +248,6 @@ document.addEventListener('click', async e => {
       if (!found) return;
       current = found; tries = 0;
       history = [current.id, ...history.filter(x => x !== current.id)].slice(0, 50); store();
-      // Nouvelle fenêtre ; si elle est bloquée, lecture dans la page
       if (!window.open('?watch=' + encodeURIComponent(current.id), '_blank')) showPlayer();
       api(`/channels/${current.id}/view`, 'POST').catch(() => {});
     } else if (d.fav) {
@@ -206,9 +264,7 @@ document.addEventListener('click', async e => {
     else if (b.closest('#admin')) await adminAction(d);
   } catch (err) { $('#auth').open ? $('#authMsg').textContent = err.message : alert(err.message); }
 });
-// Logo introuvable : on garde l'initiale de la chaîne
 $('#grid').addEventListener('error', e => e.target.matches('img') && e.target.remove(), true);
-// Barre de réseau en bas de l'écran
 document.head.insertAdjacentHTML('beforeend', `<style>body{padding-bottom:56px}
 #net{position:fixed;left:0;right:0;bottom:0;z-index:6;display:flex;gap:10px;align-items:center;justify-content:center;padding:10px;background:#07050df2;border-top:1px solid var(--line);font-size:.8rem}
 #net .bars{display:flex;gap:3px;align-items:flex-end;height:18px}#net i{width:5px;border-radius:2px;background:#ffffff30}#net i.on{background:currentColor}</style>`);
@@ -225,7 +281,6 @@ addEventListener('online', network); addEventListener('offline', network);
 navigator.connection?.addEventListener('change', network);
 $('#lang').addEventListener('click', () => setTimeout(network));
 setInterval(network, 5000); network();
-// Zapping : chaîne précédente ou suivante
 $('#close').insertAdjacentHTML('beforebegin', '<button data-step="-1">⏮</button> <button data-step="1">⏭</button> ');
 document.addEventListener('click', e => {
   const step = Number(e.target.closest('[data-step]')?.dataset.step);
@@ -238,11 +293,10 @@ document.addEventListener('click', e => {
 function showPlayer() {
   $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
 }
-// Fenêtre de lecture : seulement le lecteur
 const watchId = new URLSearchParams(location.search).get('watch');
 if (watchId) $('#close').addEventListener('click', () => { window.close(); setTimeout(() => location.replace(location.pathname), 300); });
-// Sélection multiple dans l'administration
 $('#admin').addEventListener('change', e => {
+  if (e.target.id === 'plUrl' || e.target.id === 'plFile') { inspectPlaylist(); return; }
   if (e.target.id === 'pickAll') document.querySelectorAll('.pick').forEach(x => { x.checked = e.target.checked && !x.closest('.card').hidden; });
   $('#picked').textContent = document.querySelectorAll('.pick:checked').length;
 });
@@ -253,8 +307,6 @@ async function bulk(action) {
   if (action === 'del' && !confirm(`Supprimer ${chosen.length} chaîne(s) ?`)) return;
   let done = 0, skipped = 0;
   for (const c of chosen) {
-    // L'activation groupée ne concerne que les chaînes importées dont la preuve des droits est enregistrée
-    if (action === 'on' && c.source && !c.proof) { skipped++; continue; }
     try {
       if (action === 'del') await api('/admin/channels/' + c.id, 'DELETE');
       else if (action === 'check') await api(`/admin/channels/${c.id}/check`, 'POST');
@@ -262,23 +314,27 @@ async function bulk(action) {
       done++;
     } catch { skipped++; }
   }
-  alert(`Traitées : ${done}. Ignorées : ${skipped}${skipped && action === 'on' ? ' (chaîne importée sans preuve des droits, ou erreur)' : ''}.`);
+  alert(`Traitées : ${done}. Ignorées : ${skipped}.`);
 }
-// Recherche par début de nom, sans tenir compte des accents ni des majuscules
 function startsWithQ(name, q) {
   const plain = x => x.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   return plain(name).startsWith(plain(q.trim()));
 }
 $('#admin').addEventListener('input', e => {
   if (e.target.id !== 'adminQ') return;
+  const list = $('#admin').list || [];
+  if (list.length > 300) {
+    $('#adminList').innerHTML = renderAdminChannels(list, e.target.value);
+    $('#picked').textContent = 0;
+    return;
+  }
   document.querySelectorAll('.pick').forEach(x => {
-    const c = $('#admin').list.find(y => y.id === x.value), card = x.closest('.card');
+    const c = list.find(y => y.id === x.value), card = x.closest('.card');
     card.hidden = !startsWithQ(c.name, e.target.value);
     if (card.hidden) x.checked = false;
   });
   $('#picked').textContent = document.querySelectorAll('.pick:checked').length;
 });
-// Panneaux de choix à la place des listes Android
 function showPick(el) {
   let b = el.previousElementSibling;
   if (!b?.classList.contains('pickbtn')) {
