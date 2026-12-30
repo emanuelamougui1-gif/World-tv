@@ -6,13 +6,13 @@ const T = {
     search:'Nom de la chaîne', continent:'Continent', country:'Pays', category:'Catégorie',
     login:'Connexion', register:'Inscription', logout:'Déconnexion', close:'Fermer', retry:'Réessayer',
     watch:'Regarder', empty:'Aucune chaîne ici pour le moment.', loading:'Chargement du flux…',
-    buffering:'Mise en mémoire tampon…', down:'Chaîne inaccessible pour le moment.',
-    again:'Interruption détectée, reconnexion…', unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible',
+    resolving:'Vérification HTTPS / relais du flux…', buffering:'Mise en mémoire tampon…',
+    down:'Chaîne inaccessible pour le moment.', again:'Interruption détectée, reconnexion…',
+    unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible',
     unmute:'🔊 Activer le son', tapPlay:'▶ Touchez pour démarrer la lecture',
     mutedNote:'Son coupé par le navigateur : appuyez sur « Activer le son ».',
     errUrl:'Lien vidéo invalide ou manquant.',
-    errMixed:'Flux HTTP non sécurisé bloqué sur un site HTTPS.',
-    errCors:'Lecture bloquée par le fournisseur (CORS non autorisé sur le web).',
+    errCors:'Lecture refusée : le fournisseur n’autorise pas l’accès web/relais (CORS).',
     errDenied:'Accès refusé ou restriction géographique du fournisseur.',
     errExpired:'Flux expiré ou introuvable chez le fournisseur.',
     errDrm:'Flux protégé par DRM (non lisible dans ce lecteur).',
@@ -26,13 +26,13 @@ const T = {
     search:'Channel name', continent:'Continent', country:'Country', category:'Category',
     login:'Log in', register:'Sign up', logout:'Log out', close:'Close', retry:'Retry',
     watch:'Watch', empty:'No channels here yet.', loading:'Loading stream…',
-    buffering:'Buffering…', down:'Channel currently unavailable.',
-    again:'Stream interrupted, reconnecting…', unknown:'Not checked', ok:'Checked', bad:'Unavailable',
+    resolving:'Checking HTTPS / stream relay…', buffering:'Buffering…',
+    down:'Channel currently unavailable.', again:'Stream interrupted, reconnecting…',
+    unknown:'Not checked', ok:'Checked', bad:'Unavailable',
     unmute:'🔊 Unmute', tapPlay:'▶ Tap to start playback',
     mutedNote:'Muted by browser autoplay policy: tap "Unmute".',
     errUrl:'Invalid or missing stream URL.',
-    errMixed:'Insecure HTTP stream blocked on an HTTPS page.',
-    errCors:'Playback blocked by provider (CORS not allowed for web playback).',
+    errCors:'Playback blocked: provider does not allow web/relay access (CORS).',
     errDenied:'Access denied or geo-restricted by the provider.',
     errExpired:'Stream expired or not found at provider.',
     errDrm:'DRM-protected stream (cannot be played without authorized DRM license).',
@@ -139,7 +139,7 @@ const logoOf = c => {
   return key ? `https://www.google.com/s2/favicons?domain=${SITES[key]}&sz=128` : '';
 };
 
-// --- LECTEUR VIDÉO CORRIGÉ ---
+// --- LECTEUR VIDÉO HTTP/HTTPS + RELAIS SÉCURISÉ ---
 let playSpeed = 0;
 if (!$('#unmute')) $('#retry').insertAdjacentHTML('beforebegin', '<button id="unmute" hidden></button> ');
 
@@ -164,8 +164,7 @@ function validateStreamUrl(url) {
   let u;
   try { u = new URL(url.trim()); } catch { return { ok: false, reason: t('errUrl') }; }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, reason: t('errUrl') };
-  if (location.protocol === 'https:' && u.protocol === 'http:') return { ok: false, reason: t('errMixed') };
-  return { ok: true, url: u.href };
+  return { ok: true, url: u.href, protocol: u.protocol };
 }
 function stop(keepMsg = false) {
   isStopping = true;
@@ -189,7 +188,7 @@ function stop(keepMsg = false) {
   if (!keepMsg) setMsg('', false);
   setTimeout(() => { isStopping = false; }, 0);
 }
-function armStallWatchdog(seq, ms = 15000) {
+function armStallWatchdog(seq, ms = 16000) {
   clearTimeout(stallTimer);
   stallTimer = setTimeout(() => {
     if (seq !== playSeq || !current || $('#player').hidden) return;
@@ -263,21 +262,27 @@ async function start() {
 
   let url = checkUrl.url;
   mediaRecoveries = 0; netRecoveries = 0; lastMediaRecovery = 0;
-  setMsg(t('loading'), true);
-  armStallWatchdog(seq, 16000);
-
   if (isDashUrl(url)) { fail(seq, t('errFormat'), false); return; }
 
   let useHls = isHlsUrl(url);
-  if (!useHls && !isNativeMediaUrl(url)) {
-    const diag = await api('/channels/' + encodeURIComponent(ch.id) + '/diagnose', 'POST').catch(() => null);
-    if (seq !== playSeq) return;
-    if (diag && !diag.ok) {
-      const permanent = ['cors', 'drm', 'denied', 'geo', 'expired', 'format', 'invalid'].includes(diag.kind);
-      fail(seq, diagMessage(diag, t('errNetwork')), !permanent);
+  const needsHttpsResolve = location.protocol === 'https:' && checkUrl.protocol === 'http:';
+  const ambiguousFormat = !useHls && !isNativeMediaUrl(url);
+
+  setMsg(needsHttpsResolve ? t('resolving') : t('loading'), true);
+  armStallWatchdog(seq, 18000);
+
+  if (needsHttpsResolve || ambiguousFormat) {
+    const res = await api('/channels/' + encodeURIComponent(ch.id) + '/resolve', 'POST').catch(() => null);
+    if (seq !== playSeq || current?.id !== ch.id) return;
+    if (!res) { fail(seq, t('errNetwork'), true); return; }
+    if (!res.ok) {
+      const permanent = ['cors', 'drm', 'denied', 'geo', 'expired', 'format', 'invalid'].includes(res.kind);
+      fail(seq, diagMessage(res, t('errNetwork')), !permanent);
       return;
     }
-    if (diag?.isHls) useHls = true;
+    url = res.url;
+    useHls = Boolean(res.isHls);
+    setMsg(t('loading'), true);
   }
 
   const v = $('#video');
@@ -314,9 +319,7 @@ async function start() {
       hls.on(Hls.Events.ERROR, (e, d) => {
         if (seq !== playSeq || !hls || !d.fatal) return;
         const code = d.response?.code;
-        if (d.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR || d.details?.startsWith('keySystem')) {
-          return fail(seq, t('errDrm'), false);
-        }
+        if (d.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR || d.details?.startsWith('keySystem')) return fail(seq, t('errDrm'), false);
         if (code === 401 || code === 403 || code === 451) return fail(seq, t('errDenied'), false);
         if (code === 404 || code === 410) return fail(seq, t('errExpired'), false);
         if (d.details === 'bufferAddCodecError') return fail(seq, t('errFormat'), false);
@@ -348,10 +351,7 @@ async function start() {
       return;
     }
     if (supportsNativeHls(v)) {
-      v.src = url;
-      v.load();
-      tryPlay(seq);
-      return;
+      v.src = url; v.load(); tryPlay(seq); return;
     }
     fail(seq, t('errNoHls'), false);
     return;
@@ -462,7 +462,7 @@ async function adminView() {
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     $('#admin').innerHTML = panel + importer + explorer +
-      `<input id="adminQ" type="search" placeholder="Rechercher par début de nom (${chRes.totalAll} chaînes)">
+      `<input id="adminQ" type="search" placeholder="Rechercher par nom (${chRes.totalAll} chaînes)">
       <div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label>
       <div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div>
       <button data-edit="">+ Ajouter une chaîne</button>
@@ -494,6 +494,7 @@ async function adminAction(d) {
   } else if (d.check) {
     const r = await api(`/admin/channels/${d.check}/check`, 'POST');
     if (r.status === 'down' && r.statusReason) alert('Chaîne indisponible : ' + r.statusReason);
+    else if (r.mode) alert('Chaîne disponible (' + r.mode + ').');
   } else if (d.refuse || d.reopen) await api('/admin/channels/' + (d.refuse || d.reopen), 'PUT', { refused: !!d.refuse });
   else if (d.catalogue) {
     $('#catList').textContent = 'Chargement…';
