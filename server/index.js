@@ -1,8 +1,13 @@
 const express = require('express'), bcrypt = require('bcryptjs'), path = require('path');
-const net = require('net'), dns = require('dns').promises, { Readable } = require('stream');
+const net = require('net'), dns = require('dns').promises, os = require('os'), fs = require('fs');
+const { Readable } = require('stream');
+const { execFile, spawn } = require('child_process');
+const { promisify } = require('util');
 const { randomUUID, createHmac, timingSafeEqual } = require('crypto');
 const { load, save } = require('./db');
 const { sign, guard } = require('./auth');
+const execFileAsync = promisify(execFile);
+
 let data;
 const app = express(), user = guard(() => data), admin = guard(() => data, true);
 const wrap = f => (req, res, next) => Promise.resolve(f(req, res, next)).catch(next);
@@ -58,20 +63,15 @@ const plain = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, 
 const stripProof = ({ proof, ...c }) => c;
 const pubChannels = () => data.channels.filter(c => c.active && !c.refused);
 
-// Protection anti-SSRF et validation des redirections
+// Anti-SSRF
 function isPrivateIp(ip) {
   if (!ip) return true;
   if (ip.startsWith('::ffff:')) ip = ip.slice(7);
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 0 && ip.startsWith('192.0.0.')) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a >= 224) return true;
+    if (a === 0 || a === 10 || a === 127 || a === 169 && b === 254 || a === 192 && b === 168 || a >= 224) return true;
+    if (a === 100 && b >= 64 && b <= 127 || a === 172 && b >= 16 && b <= 31 || a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 192 && ip.startsWith('192.0.0.')) return true;
     return false;
   }
   if (net.isIPv6(ip)) {
@@ -88,10 +88,7 @@ async function assertSafePublicUrl(rawUrl) {
   if (u.username || u.password) throw new Error('URL avec identifiants refusée.');
   const host = u.hostname.toLowerCase();
   if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('Hôte interne refusé.');
-  if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new Error('Adresse IP privée refusée.');
-    return u.href;
-  }
+  if (net.isIP(host)) { if (isPrivateIp(host)) throw new Error('Adresse IP privée refusée.'); return u.href; }
   const addrs = await dns.lookup(host, { all: true });
   if (!addrs.length || addrs.some(a => isPrivateIp(a.address))) throw new Error('Adresse IP privée refusée.');
   return u.href;
@@ -113,14 +110,12 @@ async function fetchPublicWithRedirects(rawUrl, { headers = {}, signal, maxRedir
   throw new Error('Trop de redirections HTTP.');
 }
 
-// Jetons HMAC signés pour le relais vidéo (empêche tout usage comme proxy ouvert)
 function signStreamToken(channelId, targetUrl, ttlSec = 6 * 3600) {
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
   const payload = Buffer.from(JSON.stringify({ id: channelId, u: targetUrl, exp })).toString('base64url');
   const sig = createHmac('sha256', process.env.JWT_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
-
 function verifyStreamToken(token, channelId) {
   if (typeof token !== 'string' || !token.includes('.')) return null;
   const [payload, sig] = token.split('.');
@@ -129,9 +124,9 @@ function verifyStreamToken(token, channelId) {
   const a = Buffer.from(sig), b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    if (parsed.id !== channelId || !parsed.u || parsed.exp < Math.floor(Date.now() / 1000)) return null;
-    return parsed.u;
+    const p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (p.id !== channelId || !p.u || p.exp < Math.floor(Date.now() / 1000)) return null;
+    return p.u;
   } catch { return null; }
 }
 
@@ -151,13 +146,9 @@ async function probeStream(rawUrl, origin = 'https://example.com', timeoutMs = 6
   try {
     let url = rawUrl;
     for (let depth = 0; depth < 3; depth++) {
-      const { response: r, finalUrl } = await fetchPublicWithRedirects(url, {
-        headers: { Origin: origin },
-        signal: AbortSignal.timeout(timeoutMs)
-      });
+      const { response: r, finalUrl } = await fetchPublicWithRedirects(url, { headers: { Origin: origin }, signal: AbortSignal.timeout(timeoutMs) });
       if (depth === 0) entryFinalUrl = finalUrl;
       if (new URL(finalUrl).protocol === 'http:') hasHttpSubResource = true;
-
       if (!r.ok) {
         await r.body?.cancel();
         if (r.status === 401 || r.status === 403) return { ok: false, kind: 'denied', reason: `Accès refusé par le fournisseur (HTTP ${r.status}).`, isHls, contentType };
@@ -165,7 +156,6 @@ async function probeStream(rawUrl, origin = 'https://example.com', timeoutMs = 6
         if (r.status === 404 || r.status === 410) return { ok: false, kind: 'expired', reason: `Flux expiré ou introuvable (HTTP ${r.status}).`, isHls, contentType };
         return { ok: false, kind: 'network', reason: `Source inaccessible (HTTP ${r.status}).`, isHls, contentType };
       }
-
       contentType = (r.headers.get('content-type') || '').toLowerCase();
       if (corpBlocks(r.headers.get('cross-origin-resource-policy'))) {
         await r.body?.cancel();
@@ -179,37 +169,29 @@ async function probeStream(rawUrl, origin = 'https://example.com', timeoutMs = 6
         await r.body?.cancel();
         return { ok: false, kind: 'format', reason: 'Format MPEG-DASH (.mpd) non pris en charge.', isHls: false, contentType };
       }
-
-      const isPlaylist = contentType.includes('mpegurl') || contentType.includes('text/plain') || /\.m3u8?(\?|#|$)/i.test(finalUrl);
+      const isRawTs = contentType.includes('mp2t') || /\.(ts|mts|m2ts)(\?|#|$)/i.test(finalUrl);
+      const isPlaylist = !isRawTs && (contentType.includes('mpegurl') || contentType.includes('text/plain') || /\.m3u8?(\?|#|$)/i.test(finalUrl));
       if (!isPlaylist) {
         const acao = r.headers.get('access-control-allow-origin');
         await r.body?.cancel();
-        if (acao && !acaoAllows(acao, origin)) {
-          return { ok: false, kind: 'cors', reason: 'Accès externe refusé par le fournisseur (CORS).', isHls: false, contentType };
-        }
+        if (acao && !acaoAllows(acao, origin)) return { ok: false, kind: 'cors', reason: 'Accès externe refusé par le fournisseur (CORS).', isHls: false, contentType };
+        if (isRawTs) return { ok: true, kind: 'raw-ts', reason: '', finalUrl: entryFinalUrl, hasHttpSubResource, isHls: false, needsRemux: true, contentType };
         return { ok: true, kind: 'ok', reason: '', finalUrl: entryFinalUrl, hasHttpSubResource, isHls: false, contentType };
       }
-
       isHls = true;
-      const acao = r.headers.get('access-control-allow-origin');
-      if (!acaoAllows(acao, origin)) {
+      if (!acaoAllows(r.headers.get('access-control-allow-origin'), origin)) {
         await r.body?.cancel();
         return { ok: false, kind: 'cors', reason: 'Flux HLS bloqué par CORS (accès web non autorisé par le fournisseur).', isHls: true, contentType };
       }
       const text = (await r.text()).replace(/^\uFEFF/, '').trimStart();
       if (!text.startsWith('#EXTM3U')) return { ok: false, kind: 'format', reason: 'Manifeste HLS invalide (#EXTM3U absent).', isHls: true, contentType };
       if (hasDrmTag(text)) return { ok: false, kind: 'drm', reason: 'Flux protégé par DRM (lecture impossible sans licence DRM autorisée).', isHls: true, contentType };
-
       const next = text.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('#'));
       if (!next) return { ok: false, kind: 'format', reason: 'Playlist HLS vide.', isHls: true, contentType };
       url = new URL(next, finalUrl).href;
       if (new URL(url).protocol === 'http:') hasHttpSubResource = true;
-
       if (text.includes('#EXTINF')) {
-        const { response: seg, finalUrl: segFinal } = await fetchPublicWithRedirects(url, {
-          headers: { Origin: origin },
-          signal: AbortSignal.timeout(timeoutMs)
-        });
+        const { response: seg, finalUrl: segFinal } = await fetchPublicWithRedirects(url, { headers: { Origin: origin }, signal: AbortSignal.timeout(timeoutMs) });
         if (new URL(segFinal).protocol === 'http:') hasHttpSubResource = true;
         await seg.body?.cancel();
         if (seg.ok) return { ok: true, kind: 'ok', reason: '', finalUrl: entryFinalUrl, hasHttpSubResource, isHls: true, contentType };
@@ -221,44 +203,174 @@ async function probeStream(rawUrl, origin = 'https://example.com', timeoutMs = 6
     }
     return { ok: false, kind: 'format', reason: 'Playlist HLS trop imbriquée.', isHls: true, contentType };
   } catch (e) {
-    const reason = e?.name === 'TimeoutError' || e?.name === 'AbortError'
-      ? 'Délai d’attente dépassé (source trop lente ou hors ligne).'
-      : (e?.message || 'Source inaccessible (erreur réseau ou DNS).');
-    return { ok: false, kind: 'network', reason, isHls, contentType };
+    return { ok: false, kind: 'network', reason: e?.name === 'TimeoutError' || e?.name === 'AbortError' ? 'Délai d’attente dépassé (source trop lente ou hors ligne).' : (e?.message || 'Source inaccessible.'), isHls, contentType };
   }
 }
 
-async function resolveChannelStream(c, origin = 'https://example.com') {
+// FFmpeg / FFprobe : détection et transcodage contrôlé (ressources + droits vérifiés)
+let ffmpegReady = { ffmpeg: false, ffprobe: false };
+async function detectFfmpeg() {
+  try { await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 }); ffmpegReady.ffmpeg = true; } catch {}
+  try { await execFileAsync('ffprobe', ['-version'], { timeout: 3000 }); ffmpegReady.ffprobe = true; } catch {}
+  console.log('FFmpeg disponible :', ffmpegReady.ffmpeg, '| FFprobe :', ffmpegReady.ffprobe);
+}
+
+const MAX_TRANSCODE_SLOTS = Math.max(1, Number(process.env.MAX_TRANSCODE_SLOTS || 2));
+const TC_ROOT = path.join(os.tmpdir(), 'wtv-tc');
+const transcodeSessions = new Map();
+
+function stopTranscodeSession(sid) {
+  const s = transcodeSessions.get(sid);
+  if (!s) return;
+  transcodeSessions.delete(sid);
+  clearInterval(s.reaper);
+  try { if (s.proc && !s.proc.killed) s.proc.kill('SIGTERM'); } catch {}
+  setTimeout(() => { try { if (s.proc && !s.proc.killed) s.proc.kill('SIGKILL'); } catch {} }, 1500);
+  fs.promises.rm(s.dir, { recursive: true, force: true }).catch(() => {});
+}
+
+async function probeCodecsWithFfprobe(targetUrl) {
+  if (!ffmpegReady.ffprobe) return null;
+  try {
+    const { stdout } = await execFileAsync('ffprobe', [
+      '-v', 'quiet', '-print_format', 'json', '-show_streams', '-show_format',
+      '-protocol_whitelist', 'file,http,https,tcp,tls,crypto', targetUrl
+    ], { timeout: 9000, maxBuffer: 1024 * 1024 });
+    const info = JSON.parse(stdout);
+    const streams = info.streams || [];
+    const video = streams.find(s => s.codec_type === 'video') || null;
+    const audio = streams.find(s => s.codec_type === 'audio') || null;
+    return { video, audio, formatName: info.format?.format_name || '' };
+  } catch { return null; }
+}
+
+async function startTranscodeSession(c, probeRes, { weakNet = false } = {}) {
+  if (!ffmpegReady.ffmpeg || process.env.ENABLE_TRANSCODE === 'false') {
+    return { ok: false, reason: 'Transcodage serveur non activé sur cet hébergement.' };
+  }
+  if (transcodeSessions.size >= MAX_TRANSCODE_SLOTS) {
+    return { ok: false, reason: 'Capacité maximale de transcodage atteinte sur le serveur.' };
+  }
+  if (process.memoryUsage().rss > 380 * 1024 * 1024) {
+    return { ok: false, reason: 'Mémoire serveur insuffisante pour démarrer un transcodage.' };
+  }
+
+  const targetUrl = await assertSafePublicUrl(probeRes.finalUrl);
+  const mediaInfo = await probeCodecsWithFfprobe(targetUrl);
+  const v = mediaInfo?.video, a = mediaInfo?.audio;
+  const vCodec = (v?.codec_name || '').toLowerCase(), aCodec = (a?.codec_name || '').toLowerCase();
+  const is8BitH264 = vCodec === 'h264' && (!v.pix_fmt || v.pix_fmt === 'yuv420p');
+  const aIsAac = !a || aCodec === 'aac';
+  const copyVideo = is8BitH264 && !(weakNet && (v?.width || 0) > 1280);
+
+  if (copyVideo && aIsAac && !probeRes.needsRemux) {
+    return { ok: false, alreadyCompatible: true, vCodec, aCodec, reason: `Flux déjà en ${vCodec || 'h264'}/${aCodec || 'aac'} ; erreur de lecture côté navigateur.` };
+  }
+
+  const sid = randomUUID();
+  const dir = path.join(TC_ROOT, sid);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const outM3u8 = path.join(dir, 'index.m3u8');
+
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+    '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3',
+    '-i', targetUrl
+  ];
+  if (v) {
+    if (copyVideo) {
+      args.push('-c:v', 'copy');
+    } else {
+      const maxW = weakNet ? 854 : 1280, br = weakNet ? '900k' : '1600k', maxR = weakNet ? '1100k' : '2000k';
+      args.push('-vf', `scale='min(${maxW},iw)':-2`, '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
+        '-profile:v', 'main', '-level', '3.1', '-pix_fmt', 'yuv420p', '-b:v', br, '-maxrate', maxR, '-bufsize', '3200k', '-g', '48');
+    }
+  } else args.push('-vn');
+
+  if (a) {
+    if (aIsAac) args.push('-c:a', 'copy');
+    else args.push('-c:a', 'aac', '-ac', '2', '-b:a', weakNet ? '96k' : '128k');
+  } else args.push('-an');
+
+  args.push('-f', 'hls', '-hls_time', '3', '-hls_list_size', '6',
+    '-hls_flags', 'delete_segments+append_list',
+    '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'), outM3u8);
+
+  const proc = spawn('ffmpeg', args, { stdio: 'ignore' });
+  const session = { sid, channelId: c.id, dir, proc, lastAccess: Date.now(), reaper: null };
+  session.reaper = setInterval(() => {
+    if (Date.now() - session.lastAccess > 22000) stopTranscodeSession(sid);
+  }, 5000);
+  proc.on('exit', () => {
+    clearInterval(session.reaper);
+    setTimeout(() => stopTranscodeSession(sid), 5000);
+  });
+  transcodeSessions.set(sid, session);
+
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      stopTranscodeSession(sid);
+      return { ok: false, reason: 'Échec de FFmpeg lors de l’ouverture du flux.' };
+    }
+    try {
+      const m = await fs.promises.readFile(outM3u8, 'utf8');
+      if (m.includes('#EXTINF')) {
+        return {
+          ok: true, sid, url: `/api/transcode/${sid}/index.m3u8`, isHls: true,
+          mode: copyVideo ? 'remux-aac' : 'transcode-h264',
+          codecs: `${vCodec || '-'}/${aCodec || '-'}`
+        };
+      }
+    } catch {}
+    await new Promise(r => setTimeout(r, 300));
+  }
+  stopTranscodeSession(sid);
+  return { ok: false, reason: 'Délai dépassé lors de la préparation du transcodage.' };
+}
+
+async function resolveChannelStream(c, origin = 'https://example.com', opts = {}) {
   if (!c.url) { c.status = 'unknown'; c.statusReason = 'Lien de flux manquant.'; c.checkedAt = Date.now(); return { ok: false, kind: 'invalid', reason: c.statusReason, isHls: false }; }
   if (!isHttp(c.url)) { c.status = 'down'; c.statusReason = 'URL invalide (http ou https requis).'; c.checkedAt = Date.now(); return { ok: false, kind: 'invalid', reason: c.statusReason, isHls: false }; }
   if (c.restricted) { c.status = 'down'; c.statusReason = 'Flux restreint par en-têtes fournisseur.'; c.checkedAt = Date.now(); return { ok: false, kind: 'denied', reason: c.statusReason, isHls: false }; }
 
-  const isHttpsSrc = /^https:\/\//i.test(c.url);
-  if (!isHttpsSrc) {
-    // 1. Privilégier automatiquement une version HTTPS officielle si disponible et valide
-    const httpsCandidate = c.url.replace(/^http:\/\//i, 'https://');
-    const up = await probeStream(httpsCandidate, origin, 4000);
-    if (up.ok && !up.hasHttpSubResource) {
-      c.status = 'ok'; c.statusReason = ''; c.checkedAt = Date.now();
-      return { ok: true, mode: 'https-upgrade', url: up.finalUrl, isHls: up.isHls, contentType: up.contentType, status: 'ok', kind: 'ok', reason: '' };
+  let chosenProbe = null, isHttpsDirect = /^https:\/\//i.test(c.url);
+  if (!isHttpsDirect) {
+    const up = await probeStream(c.url.replace(/^http:\/\//i, 'https://'), origin, 4000);
+    if (up.ok && !up.hasHttpSubResource) chosenProbe = { ...up, upgraded: true };
+  }
+  if (!chosenProbe) {
+    const p = await probeStream(c.url, origin, 6000);
+    if (!p.ok) {
+      c.status = 'down'; c.statusReason = p.reason; c.checkedAt = Date.now();
+      return { ok: false, status: 'down', kind: p.kind, reason: p.reason, isHls: p.isHls, contentType: p.contentType };
+    }
+    chosenProbe = p;
+  }
+
+  c.status = 'ok'; c.statusReason = ''; c.checkedAt = Date.now();
+
+  if (opts.preferTranscode || chosenProbe.needsRemux) {
+    const tc = await startTranscodeSession(c, chosenProbe, { weakNet: opts.weakNet });
+    if (tc.ok) {
+      return { ok: true, mode: tc.mode, sid: tc.sid, url: tc.url, isHls: true, status: 'ok', kind: 'ok', reason: '' };
+    }
+    if (chosenProbe.needsRemux) {
+      return { ok: false, status: 'down', kind: 'format', reason: tc.reason || 'Flux MPEG-TS brut incompatible avec le navigateur.', isHls: false };
+    }
+    if (opts.preferTranscode) {
+      return { ok: false, status: 'ok', kind: 'format', reason: tc.reason || 'Codec vidéo/audio incompatible avec ce navigateur.', isHls: chosenProbe.isHls };
     }
   }
 
-  // 2. Tester l'URL source (et détecter d'éventuelles redirections vers HTTPS)
-  const p = await probeStream(c.url, origin, 6000);
-  c.checkedAt = Date.now();
-  if (!p.ok) {
-    c.status = 'down'; c.statusReason = p.reason;
-    return { ok: false, status: 'down', kind: p.kind, reason: p.reason, isHls: p.isHls, contentType: p.contentType };
+  const finalIsHttps = /^https:\/\//i.test(chosenProbe.finalUrl);
+  if (finalIsHttps && !chosenProbe.hasHttpSubResource) {
+    const mode = chosenProbe.upgraded ? 'https-upgrade' : (isHttpsDirect ? 'direct' : 'https-redirect');
+    return { ok: true, mode, url: chosenProbe.finalUrl, isHls: chosenProbe.isHls, contentType: chosenProbe.contentType, status: 'ok', kind: 'ok', reason: '' };
   }
-
-  c.status = 'ok'; c.statusReason = '';
-  const finalIsHttps = /^https:\/\//i.test(p.finalUrl);
-  if (finalIsHttps && !p.hasHttpSubResource) {
-    return { ok: true, mode: isHttpsSrc ? 'direct' : 'https-redirect', url: p.finalUrl, isHls: p.isHls, contentType: p.contentType, status: 'ok', kind: 'ok', reason: '' };
-  }
-  const proxyUrl = `/api/stream/${encodeURIComponent(c.id)}?t=${encodeURIComponent(signStreamToken(c.id, p.finalUrl))}`;
-  return { ok: true, mode: 'proxy', url: proxyUrl, isHls: p.isHls, contentType: p.contentType, status: 'ok', kind: 'ok', reason: '' };
+  const proxyUrl = `/api/stream/${encodeURIComponent(c.id)}?t=${encodeURIComponent(signStreamToken(c.id, chosenProbe.finalUrl))}`;
+  return { ok: true, mode: 'proxy', url: proxyUrl, isHls: chosenProbe.isHls, contentType: chosenProbe.contentType, status: 'ok', kind: 'ok', reason: '' };
 }
 
 function rewriteProxyUri(uri, baseUrl, channelId) {
@@ -266,38 +378,27 @@ function rewriteProxyUri(uri, baseUrl, channelId) {
   try { abs = new URL(uri, baseUrl).href; } catch { return uri; }
   const u = new URL(abs);
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return uri;
-  const looksPlaylist = /\.m3u8?(\?|#|$)/i.test(abs);
-  if (u.protocol === 'https:' && !looksPlaylist) return abs;
+  if (u.protocol === 'https:' && !/\.m3u8?(\?|#|$)/i.test(abs)) return abs;
   return `/api/stream/${encodeURIComponent(channelId)}?t=${encodeURIComponent(signStreamToken(channelId, abs))}`;
 }
-
 function rewriteM3u8(text, baseUrl, channelId) {
   return text.split(/\r?\n/).map(line => {
     const trimmed = line.trim();
     if (!trimmed) return line;
-    if (trimmed.startsWith('#')) {
-      return line.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${rewriteProxyUri(uri, baseUrl, channelId)}"`);
-    }
+    if (trimmed.startsWith('#')) return line.replace(/URI="([^"]+)"/gi, (_, uri) => `URI="${rewriteProxyUri(uri, baseUrl, channelId)}"`);
     return rewriteProxyUri(trimmed, baseUrl, channelId);
   }).join('\n');
 }
 
-// Endpoints publics rapides et paginés
+// Endpoints publics
 app.get('/api/channels/home', (req, res) => {
   const list = pubChannels();
   const countries = [...new Set(list.map(c => c.country).filter(Boolean))].sort();
   if (!list.length) return res.json({ total: 0, countries, star: null, shelves: [] });
   let star = list[0];
-  for (const c of list) {
-    if (((c.status === 'ok') - (star.status === 'ok')) > 0 || (c.status === star.status && c.views > star.views)) star = c;
-  }
+  for (const c of list) if (((c.status === 'ok') - (star.status === 'ok')) > 0 || (c.status === star.status && c.views > star.views)) star = c;
   const byCat = new Map();
-  for (const c of list) {
-    const cat = c.category || 'Culture';
-    let arr = byCat.get(cat);
-    if (!arr) { arr = []; byCat.set(cat, arr); }
-    arr.push(c);
-  }
+  for (const c of list) { const cat = c.category || 'Culture'; let arr = byCat.get(cat); if (!arr) { arr = []; byCat.set(cat, arr); } arr.push(c); }
   const order = ['Actualités','Sports','Films et divertissement','Musique','Documentaires','Enfants','Culture','Religion'];
   const shelves = [];
   for (const cat of [...new Set([...order, ...byCat.keys()])]) {
@@ -334,9 +435,7 @@ app.get('/api/channels/:id', (req, res) => {
   if (!c) return res.sendStatus(404);
   res.json(stripProof(c));
 });
-
 app.get('/api/channels', (req, res) => res.json(pubChannels().slice(0, 500).map(stripProof)));
-
 app.post('/api/channels/:id/view', (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id);
   if (c) { c.views++; scheduleSave(20000); }
@@ -347,14 +446,17 @@ const handleResolve = wrap(async (req, res) => {
   const c = pubChannels().find(x => x.id === req.params.id);
   if (!c) return res.sendStatus(404);
   const prevStatus = c.status;
-  const result = await resolveChannelStream(c, req.headers.origin || 'https://example.com');
+  const result = await resolveChannelStream(c, req.headers.origin || 'https://example.com', {
+    preferTranscode: Boolean(req.body?.preferTranscode),
+    weakNet: Boolean(req.body?.weakNet)
+  });
   if (c.status !== prevStatus || !result.ok) scheduleSave(15000);
   res.json(result);
 });
 app.post('/api/channels/:id/resolve', handleResolve);
 app.post('/api/channels/:id/diagnose', handleResolve);
 
-// Relais vidéo HTTPS sécurisé pour flux HTTP autorisés
+// Relais vidéo HTTPS sécurisé
 app.get('/api/stream/:id', wrap(async (req, res) => {
   const c = pubChannels().find(x => x.id === req.params.id);
   if (!c || c.restricted) return res.sendStatus(404);
@@ -363,57 +465,36 @@ app.get('/api/stream/:id', wrap(async (req, res) => {
 
   const ac = new AbortController();
   res.on('close', () => { if (!res.writableEnded) ac.abort(); });
-
   const origin = req.headers.origin || 'https://example.com';
-  const reqHeaders = { Origin: origin };
-  if (req.headers.range) reqHeaders.Range = req.headers.range;
+  const reqHeaders = { Origin: origin, ...(req.headers.range && { Range: req.headers.range }) };
 
   const { response: r, finalUrl } = await fetchPublicWithRedirects(targetUrl, { headers: reqHeaders, signal: ac.signal });
   if (!r.ok && r.status !== 206) {
     await r.body?.cancel();
     return res.status(r.status === 401 || r.status === 403 || r.status === 451 || r.status === 404 || r.status === 410 ? r.status : 502).end();
   }
-  if (corpBlocks(r.headers.get('cross-origin-resource-policy'))) {
-    await r.body?.cancel();
-    return res.status(403).end();
-  }
-
+  if (corpBlocks(r.headers.get('cross-origin-resource-policy'))) { await r.body?.cancel(); return res.status(403).end(); }
   const ct = (r.headers.get('content-type') || '').toLowerCase();
-  if (ct.includes('text/html') || ct.includes('dash+xml')) {
-    await r.body?.cancel();
-    return res.status(415).end();
-  }
+  if (ct.includes('text/html') || ct.includes('dash+xml')) { await r.body?.cancel(); return res.status(415).end(); }
 
-  const isPlaylist = ct.includes('mpegurl') || ct.includes('text/plain') || /\.m3u8?(\?|#|$)/i.test(finalUrl);
+  const isPlaylist = !ct.includes('mp2t') && (ct.includes('mpegurl') || ct.includes('text/plain') || /\.m3u8?(\?|#|$)/i.test(finalUrl));
   if (isPlaylist) {
-    if (!acaoAllows(r.headers.get('access-control-allow-origin'), origin)) {
-      await r.body?.cancel();
-      return res.status(403).end();
-    }
-    const len = Number(r.headers.get('content-length') || 0);
-    if (len > 3 * 1024 * 1024) { await r.body?.cancel(); return res.status(413).end(); }
+    if (!acaoAllows(r.headers.get('access-control-allow-origin'), origin)) { await r.body?.cancel(); return res.status(403).end(); }
+    if (Number(r.headers.get('content-length') || 0) > 3 * 1024 * 1024) { await r.body?.cancel(); return res.status(413).end(); }
     const text = (await r.text()).replace(/^\uFEFF/, '');
     if (!text.trimStart().startsWith('#EXTM3U')) return res.status(415).end();
     if (hasDrmTag(text)) return res.status(403).end();
-
-    const rewritten = rewriteM3u8(text, finalUrl, c.id);
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.send(rewritten);
+    return res.send(rewriteM3u8(text, finalUrl, c.id));
   }
 
   const acao = r.headers.get('access-control-allow-origin');
-  if (acao && !acaoAllows(acao, origin)) {
-    await r.body?.cancel();
-    return res.status(403).end();
-  }
-
+  if (acao && !acaoAllows(acao, origin)) { await r.body?.cancel(); return res.status(403).end(); }
   res.status(r.status);
   for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
-    const val = r.headers.get(h);
-    if (val) res.setHeader(h, val);
+    const val = r.headers.get(h); if (val) res.setHeader(h, val);
   }
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -423,7 +504,23 @@ app.get('/api/stream/:id', wrap(async (req, res) => {
   nodeStream.pipe(res);
 }));
 
-// Vérification progressive : max 80 chaînes par cycle
+// Endpoints des sessions FFmpeg HLS contrôlées
+app.get('/api/transcode/:sid/:file', (req, res) => {
+  const s = transcodeSessions.get(req.params.sid);
+  const file = path.basename(String(req.params.file || ''));
+  if (!s || !/^[a-z0-9_.-]+$/i.test(file) || !/\.(m3u8|ts)$/i.test(file)) return res.sendStatus(404);
+  s.lastAccess = Date.now();
+  const fullPath = path.join(s.dir, file);
+  if (!fs.existsSync(fullPath)) return res.sendStatus(404);
+  res.setHeader('Content-Type', file.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl; charset=utf-8' : 'video/mp2t');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(fullPath);
+});
+app.post('/api/transcode/:sid/stop', (req, res) => {
+  stopTranscodeSession(req.params.sid);
+  res.sendStatus(204);
+});
+
 let checkingAll = false;
 async function checkAll() {
   if (checkingAll) return;
@@ -434,9 +531,7 @@ async function checkAll() {
       .filter(x => x.active && (!x.checkedAt || x.status === 'unknown' || x.checkedAt < staleBefore))
       .sort((a, b) => (a.checkedAt || 0) - (b.checkedAt || 0))
       .slice(0, 80);
-    for (let i = 0; i < due.length; i += 5) {
-      await Promise.allSettled(due.slice(i, i + 5).map(c => resolveChannelStream(c)));
-    }
+    for (let i = 0; i < due.length; i += 5) await Promise.allSettled(due.slice(i, i + 5).map(c => resolveChannelStream(c)));
     if (due.length) await save();
   } finally { checkingAll = false; }
 }
@@ -452,49 +547,24 @@ const CONTINENTS = {
 const CATEGORIES = { news: 'Actualités', sports: 'Sports', movies: 'Films et divertissement', entertainment: 'Films et divertissement',
   series: 'Films et divertissement', music: 'Musique', documentary: 'Documentaires', kids: 'Enfants', animation: 'Enfants', religious: 'Religion' };
 const regions = new Intl.DisplayNames(['fr'], { type: 'region' });
-const codeOf = id => {
-  const base = String(id || '').split('@')[0];
-  if (!base.includes('.')) return '';
-  const suffix = base.split('.').pop().toLowerCase();
-  return /^[a-z]{2}$/.test(suffix) ? suffix : '';
-};
-const countryName = code => {
-  if (!/^[a-z]{2}$/i.test(code)) return 'Non précisé';
-  const iso = code.toLowerCase() === 'uk' ? 'GB' : code.toUpperCase();
-  try { return regions.of(iso) || 'Non précisé'; } catch { return 'Non précisé'; }
-};
+const codeOf = id => { const b = String(id || '').split('@')[0]; if (!b.includes('.')) return ''; const s = b.split('.').pop().toLowerCase(); return /^[a-z]{2}$/.test(s) ? s : ''; };
+const countryName = code => { if (!/^[a-z]{2}$/i.test(code)) return 'Non précisé'; try { return regions.of(code.toLowerCase() === 'uk' ? 'GB' : code.toUpperCase()) || 'Non précisé'; } catch { return 'Non précisé'; } };
 
 function parseM3U(text, baseUrl = '') {
-  const cleanText = String(text || '').replace(/^\uFEFF/, '');
-  const lines = cleanText.split(/\r?\n/).map(l => l.trim());
-  if (lines.some(l => /^#EXT-X-(STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE)\b/i.test(l))) {
-    return { type: 'hls-stream', entries: [] };
-  }
-  const out = [];
-  let item = null;
+  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/).map(l => l.trim());
+  if (lines.some(l => /^#EXT-X-(STREAM-INF|TARGETDURATION|MEDIA-SEQUENCE)\b/i.test(l))) return { type: 'hls-stream', entries: [] };
+  const out = []; let item = null;
   for (const line of lines) {
     if (line.startsWith('#EXTINF')) {
-      const attr = k => {
-        const m = line.match(new RegExp(k + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s,]+))', 'i'));
-        return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : '';
-      };
+      const attr = k => { const m = line.match(new RegExp(k + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s,]+))', 'i')); return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : ''; };
       const rawName = line.replace(/^(?:[^",]|"[^"]*"|'[^']*')*,/, '').trim();
-      item = {
-        tvgId: attr('tvg-id'), logo: attr('tvg-logo'), group: attr('group-title'),
-        name: rawName === line ? (attr('tvg-name') || '') : (rawName || attr('tvg-name')),
-        restricted: /http-(referrer|user-agent)=/i.test(line)
-      };
-    } else if (item && line.startsWith('#EXTGRP:') && !item.group) {
-      item.group = line.slice(8).trim();
-    } else if (item && /^#EXTVLCOPT:http-/i.test(line)) {
-      item.restricted = true;
-    } else if (item && line && !line.startsWith('#')) {
-      const pipeRestricted = /\|(?:Referer|User-Agent)=/i.test(line);
-      const rawUrl = line.split('|')[0].trim();
-      let resolvedUrl = rawUrl;
-      if (baseUrl && !/^[a-z]+:/i.test(rawUrl)) { try { resolvedUrl = new URL(rawUrl, baseUrl).href; } catch {} }
-      let resolvedLogo = item.logo;
-      if (resolvedLogo && baseUrl && !/^[a-z]+:/i.test(resolvedLogo)) { try { resolvedLogo = new URL(resolvedLogo, baseUrl).href; } catch {} }
+      item = { tvgId: attr('tvg-id'), logo: attr('tvg-logo'), group: attr('group-title'), name: rawName === line ? (attr('tvg-name') || '') : (rawName || attr('tvg-name')), restricted: /http-(referrer|user-agent)=/i.test(line) };
+    } else if (item && line.startsWith('#EXTGRP:') && !item.group) item.group = line.slice(8).trim();
+    else if (item && /^#EXTVLCOPT:http-/i.test(line)) item.restricted = true;
+    else if (item && line && !line.startsWith('#')) {
+      const pipeRestricted = /\|(?:Referer|User-Agent)=/i.test(line), rawUrl = line.split('|')[0].trim();
+      let resolvedUrl = rawUrl; if (baseUrl && !/^[a-z]+:/i.test(rawUrl)) { try { resolvedUrl = new URL(rawUrl, baseUrl).href; } catch {} }
+      let resolvedLogo = item.logo; if (resolvedLogo && baseUrl && !/^[a-z]+:/i.test(resolvedLogo)) { try { resolvedLogo = new URL(resolvedLogo, baseUrl).href; } catch {} }
       out.push({ ...item, logo: isHttp(resolvedLogo) ? resolvedLogo : '', url: resolvedUrl, urlValid: isHttp(resolvedUrl), restricted: item.restricted || pipeRestricted });
       item = null;
     }
@@ -505,27 +575,17 @@ function parseM3U(text, baseUrl = '') {
 function inspectAllowedConfig() {
   const ids = [], urls = [], invalid = [];
   for (const item of parseEnvList(process.env.IPTV_AUTORISEES)) {
-    if (/^https?:\/\//i.test(item)) {
-      if (isHttp(item)) urls.push(item); else invalid.push(`${item} : URL invalide`);
-    } else if (/\s/.test(item) || /\.(m3u8?)$/i.test(item) || /[\\/]/.test(item)) {
-      invalid.push(`${item} : identifiant invalide`);
-    } else if (/^[a-z]{2}$/i.test(item)) {
-      urls.push(`https://iptv-org.github.io/iptv/countries/${item.toLowerCase()}.m3u`);
-    } else {
-      ids.push(item);
-    }
+    if (/^https?:\/\//i.test(item)) { if (isHttp(item)) urls.push(item); else invalid.push(`${item} : URL invalide`); }
+    else if (/\s/.test(item) || /\.(m3u8?)$/i.test(item) || /[\\/]/.test(item)) invalid.push(`${item} : identifiant invalide`);
+    else if (/^[a-z]{2}$/i.test(item)) urls.push(`https://iptv-org.github.io/iptv/countries/${item.toLowerCase()}.m3u`);
+    else ids.push(item);
   }
   return { ids, urls, invalid };
 }
-
 const isAllowedId = (tvgId, ids) => {
-  const cleanId = String(tvgId || '').trim();
-  if (!cleanId) return false;
+  const cleanId = String(tvgId || '').trim(); if (!cleanId) return false;
   const full = cleanId.toLowerCase(), base = full.split('@')[0];
-  return ids.some(x => {
-    const xl = String(x || '').trim().toLowerCase();
-    return xl === full || (!xl.includes('@') && xl === base) || (!full.includes('@') && xl.split('@')[0] === base);
-  });
+  return ids.some(x => { const xl = String(x || '').trim().toLowerCase(); return xl === full || (!xl.includes('@') && xl === base) || (!full.includes('@') && xl.split('@')[0] === base); });
 };
 
 let catalogue = { at: 0, list: [] };
@@ -572,10 +632,7 @@ async function loadPlaylistPayload({ url = '', content = '', name = '' }) {
 function synchronizeEntries(entries, { source = 'm3u', playlistId = '', active = true } = {}) {
   const stats = { total: entries.length, valid: 0, added: 0, updated: 0, activated: 0, duplicates: 0, skipped: 0 };
   const byUrl = new Map(), byTvgId = new Map();
-  for (const c of data.channels) {
-    if (c.url) byUrl.set(c.url, c);
-    if (c.tvgId) byTvgId.set(c.tvgId, c);
-  }
+  for (const c of data.channels) { if (c.url) byUrl.set(c.url, c); if (c.tvgId) byTvgId.set(c.tvgId, c); }
   const now = Date.now();
   for (const e of entries) {
     if (!e.urlValid || e.restricted) { stats.skipped++; continue; }
@@ -584,27 +641,21 @@ function synchronizeEntries(entries, { source = 'm3u', playlistId = '', active =
     if (old) {
       let changed = false;
       if (e.tvgId && old.tvgId === e.tvgId && old.url !== e.url) {
-        byUrl.delete(old.url);
-        old.url = e.url; old.sourceUrl = e.url; old.status = 'unknown'; old.statusReason = '';
-        byUrl.set(e.url, old);
-        stats.updated++; changed = true;
+        byUrl.delete(old.url); old.url = e.url; old.sourceUrl = e.url; old.status = 'unknown'; old.statusReason = '';
+        byUrl.set(e.url, old); stats.updated++; changed = true;
       }
       if (active && !old.active && !old.refused) { old.active = true; stats.activated++; changed = true; }
       if (!changed) stats.duplicates++;
       continue;
     }
-    const code = codeOf(e.tvgId);
-    const continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
+    const code = codeOf(e.tvgId), continent = Object.keys(CONTINENTS).find(k => CONTINENTS[k].split(' ').includes(code)) || '';
     const ch = {
       id: randomUUID(), tvgId: e.tvgId || '', source, sourceUrl: e.url, ...(playlistId ? { playlistId } : {}),
       name: (e.name || 'Sans nom').slice(0, 200), url: e.url, logo: e.logo || '',
-      country: countryName(code), continent,
-      category: CATEGORIES[(e.group || '').split(';')[0].toLowerCase()] || 'Culture',
+      country: countryName(code), continent, category: CATEGORIES[(e.group || '').split(';')[0].toLowerCase()] || 'Culture',
       active, status: 'unknown', statusReason: '', views: 0, createdAt: now
     };
-    data.channels.push(ch);
-    byUrl.set(ch.url, ch);
-    if (ch.tvgId) byTvgId.set(ch.tvgId, ch);
+    data.channels.push(ch); byUrl.set(ch.url, ch); if (ch.tvgId) byTvgId.set(ch.tvgId, ch);
     stats.added++;
   }
   return stats;
@@ -633,8 +684,7 @@ async function syncIPTV() {
       catch (e) { stats.errors.push(`Catalogue global : ${e.message}`); }
     }
     for (const plUrl of cfg.urls) {
-      try { entries.push(...(await loadPlaylistPayload({ url: plUrl })).entries); }
-      catch (e) { stats.errors.push(`${plUrl} : ${e.message}`); }
+      try { entries.push(...(await loadPlaylistPayload({ url: plUrl })).entries); } catch (e) { stats.errors.push(`${plUrl} : ${e.message}`); }
     }
     for (const pl of (data.playlists || []).filter(p => p.url)) {
       try {
@@ -651,18 +701,11 @@ async function syncIPTV() {
       stats.found += entries.length; stats.added += s.added; stats.updated += s.updated;
       stats.duplicates += s.duplicates; stats.skipped += s.skipped + (entries.length - filtered.length);
     }
-    stats.finishedAt = Date.now();
-    data.syncStats = stats;
-    await save();
-    return stats;
+    stats.finishedAt = Date.now(); data.syncStats = stats; await save(); return stats;
   } finally { syncing = false; }
 }
 
-// Administration IPTV & Catalogue
-app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => {
-  if (syncing) return res.status(409).json({ error: 'Synchronisation déjà en cours.' });
-  res.json(await syncIPTV());
-}));
+app.post('/api/admin/iptv/sync', admin, wrap(async (req, res) => { if (syncing) return res.status(409).json({ error: 'Synchronisation déjà en cours.' }); res.json(await syncIPTV()); }));
 app.get('/api/admin/iptv/stats', admin, (req, res) => {
   const cfg = inspectAllowedConfig();
   res.json({ syncing, authorized: [...cfg.ids, ...cfg.urls], invalidConfig: cfg.invalid, last: data.syncStats || null, imported: data.channels.filter(c => c.source === 'iptv-org').length });
@@ -685,7 +728,6 @@ app.post('/api/admin/catalogue', admin, wrap(async (req, res) => {
   await save(); res.sendStatus(201);
 }));
 
-// Playlists M3U / M3U8
 app.get('/api/admin/playlists', admin, (req, res) => {
   const counts = new Map();
   for (const c of data.channels) if (c.playlistId) counts.set(c.playlistId, (counts.get(c.playlistId) || 0) + 1);
@@ -697,11 +739,7 @@ app.post('/api/admin/playlists/inspect', admin, wrap(async (req, res) => {
   const { type, entries } = await loadPlaylistPayload({ url, content });
   const byUrl = new Set(data.channels.map(c => c.url).filter(Boolean)), byTvgId = new Set(data.channels.map(c => c.tvgId).filter(Boolean));
   let valid = 0, newCount = 0, existing = 0, skipped = 0;
-  for (const e of entries) {
-    if (!e.urlValid || e.restricted) { skipped++; continue; }
-    valid++;
-    if (byUrl.has(e.url) || (e.tvgId && byTvgId.has(e.tvgId))) existing++; else newCount++;
-  }
+  for (const e of entries) { if (!e.urlValid || e.restricted) { skipped++; continue; } valid++; if (byUrl.has(e.url) || (e.tvgId && byTvgId.has(e.tvgId))) existing++; else newCount++; }
   res.json({ type, total: entries.length, valid, newCount, existing, skipped });
 }));
 app.post('/api/admin/playlists', admin, wrap(async (req, res) => {
@@ -714,8 +752,7 @@ app.post('/api/admin/playlists', admin, wrap(async (req, res) => {
   if (!playlist) { playlist = { id: randomUUID(), name, url: url || '', createdAt: Date.now() }; (data.playlists ||= []).push(playlist); }
   playlist.lastSyncAt = Date.now(); playlist.total = entries.length;
   const stats = synchronizeEntries(entries, { source: isIptvOrgUrl(url) ? 'iptv-org' : 'm3u', playlistId: playlist.id, active: wantActive });
-  await save();
-  res.json({ ...stats, playlistName: playlist.name });
+  await save(); res.json({ ...stats, playlistName: playlist.name });
 }));
 app.post('/api/admin/playlists/:id/sync', admin, wrap(async (req, res) => {
   const playlist = (data.playlists || []).find(p => p.id === req.params.id);
@@ -724,8 +761,7 @@ app.post('/api/admin/playlists/:id/sync', admin, wrap(async (req, res) => {
   const { entries } = await loadPlaylistPayload({ url: playlist.url, name: playlist.name });
   playlist.lastSyncAt = Date.now(); playlist.total = entries.length;
   const stats = synchronizeEntries(entries, { source: isIptvOrgUrl(playlist.url) ? 'iptv-org' : 'm3u', playlistId: playlist.id, active: true });
-  await save();
-  res.json(stats);
+  await save(); res.json(stats);
 }));
 app.delete('/api/admin/playlists/:id', admin, wrap(async (req, res) => {
   data.playlists = (data.playlists || []).filter(p => p.id !== req.params.id);
@@ -765,8 +801,8 @@ app.put('/api/admin/channels/:id', admin, wrap(async (req, res) => {
   if (o.url && o.url !== c.url) { c.status = 'unknown'; c.statusReason = ''; }
   if (o.refused) Object.assign(o, { active: false });
   if (o.active === true) {
-    if (!(o.url ?? c.url)) return res.status(400).json({ error: 'Publication impossible : lien de flux manquant. Cliquez sur "Modifier" pour ajouter une URL.' });
-    if (o.refused ?? c.refused) return res.status(400).json({ error: 'Publication impossible : chaîne refusée. Cliquez d’abord sur "Réexaminer".' });
+    if (!(o.url ?? c.url)) return res.status(400).json({ error: 'Publication impossible : lien de flux manquant.' });
+    if (o.refused ?? c.refused) return res.status(400).json({ error: 'Publication impossible : chaîne refusée.' });
   }
   Object.assign(c, o); await save(); res.sendStatus(204);
 }));
@@ -780,8 +816,7 @@ app.post('/api/admin/channels/:id/check', admin, wrap(async (req, res) => {
   const c = data.channels.find(x => x.id === req.params.id);
   if (!c) return res.sendStatus(404);
   const resCheck = await resolveChannelStream(c, req.headers.origin || 'https://example.com');
-  await save();
-  res.json({ status: c.status, statusReason: c.statusReason || '', mode: resCheck.mode || '' });
+  await save(); res.json({ status: c.status, statusReason: c.statusReason || '', mode: resCheck.mode || '' });
 }));
 app.get('/api/admin/users', admin, (req, res) => res.json(data.users.map(u => ({ id: u.id, email: u.email, role: u.role }))));
 app.delete('/api/admin/users/:id', admin, wrap(async (req, res) => {
@@ -794,8 +829,13 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: err.type === 'entity.too.large' ? 'Fichier trop volumineux pour le serveur.' : (err.message || 'Erreur du serveur.') });
 });
 
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { for (const sid of [...transcodeSessions.keys()]) stopTranscodeSession(sid); process.exit(0); });
+}
+
 (async () => {
   if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET manquant');
+  await detectFfmpeg();
   data = await load();
   const email = process.env.ADMIN_EMAIL?.toLowerCase(), pw = process.env.ADMIN_PASSWORD;
   if (email && pw && !data.users.some(u => u.role === 'admin')) {
