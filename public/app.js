@@ -6,9 +6,9 @@ const T = {
     search:'Nom de la chaîne', continent:'Continent', country:'Pays', category:'Catégorie',
     login:'Connexion', register:'Inscription', logout:'Déconnexion', close:'Fermer', retry:'Réessayer',
     watch:'Regarder', empty:'Aucune chaîne ici pour le moment.', loading:'Chargement du flux…',
-    resolving:'Vérification HTTPS / relais du flux…', buffering:'Mise en mémoire tampon…',
-    down:'Chaîne inaccessible pour le moment.', again:'Interruption détectée, reconnexion…',
-    unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible',
+    resolving:'Vérification HTTPS / relais du flux…', transcoding:'Adaptation du codec vidéo/audio en cours…',
+    buffering:'Mise en mémoire tampon…', down:'Chaîne inaccessible pour le moment.',
+    again:'Interruption détectée, reconnexion…', unknown:'Non vérifiée', ok:'Vérifiée', bad:'Indisponible',
     unmute:'🔊 Activer le son', tapPlay:'▶ Touchez pour démarrer la lecture',
     mutedNote:'Son coupé par le navigateur : appuyez sur « Activer le son ».',
     errUrl:'Lien vidéo invalide ou manquant.',
@@ -16,7 +16,7 @@ const T = {
     errDenied:'Accès refusé ou restriction géographique du fournisseur.',
     errExpired:'Flux expiré ou introuvable chez le fournisseur.',
     errDrm:'Flux protégé par DRM (non lisible dans ce lecteur).',
-    errFormat:'Format ou codec vidéo incompatible avec ce navigateur.',
+    errFormat:'Format ou codec vidéo/audio incompatible avec ce navigateur.',
     errNetwork:'Erreur réseau ou serveur vidéo inaccessible.',
     errTimeout:'Délai d’attente dépassé : le flux ne répond pas.',
     errNoHls:'Ce navigateur ne prend pas en charge les flux HLS (.m3u8).'
@@ -26,9 +26,9 @@ const T = {
     search:'Channel name', continent:'Continent', country:'Country', category:'Category',
     login:'Log in', register:'Sign up', logout:'Log out', close:'Close', retry:'Retry',
     watch:'Watch', empty:'No channels here yet.', loading:'Loading stream…',
-    resolving:'Checking HTTPS / stream relay…', buffering:'Buffering…',
-    down:'Channel currently unavailable.', again:'Stream interrupted, reconnecting…',
-    unknown:'Not checked', ok:'Checked', bad:'Unavailable',
+    resolving:'Checking HTTPS / stream relay…', transcoding:'Adapting video/audio codec…',
+    buffering:'Buffering…', down:'Channel currently unavailable.',
+    again:'Stream interrupted, reconnecting…', unknown:'Not checked', ok:'Checked', bad:'Unavailable',
     unmute:'🔊 Unmute', tapPlay:'▶ Tap to start playback',
     mutedNote:'Muted by browser autoplay policy: tap "Unmute".',
     errUrl:'Invalid or missing stream URL.',
@@ -36,7 +36,7 @@ const T = {
     errDenied:'Access denied or geo-restricted by the provider.',
     errExpired:'Stream expired or not found at provider.',
     errDrm:'DRM-protected stream (cannot be played without authorized DRM license).',
-    errFormat:'Video format or codec not supported by this browser.',
+    errFormat:'Video or audio codec/format not supported by this browser.',
     errNetwork:'Network error or video server unreachable.',
     errTimeout:'Connection timed out: stream is not responding.',
     errNoHls:'This browser does not support HLS (.m3u8) streams.'
@@ -50,7 +50,7 @@ let channels = [], homeData = { total: 0, countries: [], star: null, shelves: []
 let browseList = [], browseTotal = 0, browseHasMore = false, renderToken = 0, searchTimer, adminTimer;
 let tab = 'all', favorites = read('favorites'), history = read('history');
 let hls = null, current = null, tries = 0, timer = null, stallTimer = null, playSeq = 0, isStopping = false;
-let mediaRecoveries = 0, netRecoveries = 0, lastMediaRecovery = 0;
+let mediaRecoveries = 0, netRecoveries = 0, lastMediaRecovery = 0, activeTranscodeSid = null, transcodeAttempted = false, triedBadLevels = new Set();
 const t = k => T[lang][k];
 
 async function api(url, method = 'GET', body) {
@@ -119,9 +119,7 @@ async function render(append = false) {
   try {
     const ids = tab === 'fav' ? favorites : tab === 'hist' ? history : null;
     if (ids && !ids.length) { $('#grid').innerHTML = `<p>${t('empty')}</p>`; return; }
-    const res = await api('/channels/browse', 'POST', {
-      tab, q, continent, country, category, ids, offset: browseList.length, limit: 60
-    });
+    const res = await api('/channels/browse', 'POST', { tab, q, continent, country, category, ids, offset: browseList.length, limit: 60 });
     if (tok !== renderToken) return;
     browseList = append ? [...browseList, ...res.items] : res.items;
     browseTotal = res.total; browseHasMore = res.hasMore;
@@ -139,7 +137,7 @@ const logoOf = c => {
   return key ? `https://www.google.com/s2/favicons?domain=${SITES[key]}&sz=128` : '';
 };
 
-// --- LECTEUR VIDÉO HTTP/HTTPS + RELAIS SÉCURISÉ ---
+// --- CAPACITÉS NAVIGATEUR / ANDROID & LECTEUR VIDÉO ---
 let playSpeed = 0;
 if (!$('#unmute')) $('#retry').insertAdjacentHTML('beforebegin', '<button id="unmute" hidden></button> ');
 
@@ -147,6 +145,53 @@ const isHlsUrl = u => /\.m3u8?(\?|#|$)/i.test(u) || /[?&](format|type)=m3u8/i.te
 const isDashUrl = u => /\.mpd(\?|#|$)/i.test(u);
 const isNativeMediaUrl = u => /\.(mp4|m4v|webm|ogv|ogg|mov|mp3|aac|m4a)(\?|#|$)/i.test(u);
 const supportsNativeHls = v => Boolean(v.canPlayType('application/vnd.apple.mpegurl') || v.canPlayType('application/x-mpegURL'));
+
+function detectCapabilities() {
+  const v = document.createElement('video');
+  const ms = window.MediaSource || window.ManagedMediaSource;
+  const mse = Boolean(ms && typeof ms.isTypeSupported === 'function');
+  const can = mime => (mse && ms.isTypeSupported(mime)) || Boolean(v.canPlayType(mime));
+  const link = navigator.connection;
+  const isWeakNet = Boolean(link && (link.saveData || ['slow-2g', '2g', '3g'].includes(link.effectiveType) || (link.downlink > 0 && link.downlink < 2.5)));
+  return {
+    mse,
+    h264: can('video/mp4; codecs="avc1.42E01E"'),
+    hevc: can('video/mp4; codecs="hvc1.1.6.L120.90"') || can('video/mp4; codecs="hev1.1.6.L120.90"'),
+    av1: can('video/mp4; codecs="av01.0.08M.08"'),
+    vp9: can('video/webm; codecs="vp9"'),
+    aac: can('audio/mp4; codecs="mp4a.40.2"'),
+    ac3: can('audio/mp4; codecs="ac-3"'),
+    ec3: can('audio/mp4; codecs="ec-3"'),
+    nativeHls: supportsNativeHls(v),
+    isAndroid: /Android/i.test(navigator.userAgent),
+    isWeakNet
+  };
+}
+
+function isCompatibleLevel(lvl, caps) {
+  const vc = (lvl.videoCodec || '').toLowerCase(), ac = (lvl.audioCodec || '').toLowerCase();
+  const ms = window.MediaSource || window.ManagedMediaSource;
+  if (vc) {
+    if (/^(hev1|hvc1)/.test(vc) && !caps.hevc) return false;
+    if (/^av01/.test(vc) && !caps.av1) return false;
+    if (/^vp0?9/.test(vc) && !caps.vp9) return false;
+    if (/^avc1/.test(vc) && caps.mse && !ms.isTypeSupported(`video/mp4; codecs="${vc}"`)) return false;
+  }
+  if (ac) {
+    if (/^ac-3/.test(ac) && !caps.ac3) return false;
+    if (/^ec-3/.test(ac) && !caps.ec3) return false;
+    if (/^mp4a/.test(ac) && !caps.aac) return false;
+  }
+  return true;
+}
+const isAvcAacLevel = lvl => {
+  const vc = (lvl.videoCodec || '').toLowerCase(), ac = (lvl.audioCodec || '').toLowerCase();
+  return (!vc || /^avc1/.test(vc)) && (!ac || /^mp4a\.40/.test(ac));
+};
+const describeCodecs = lvl => {
+  const parts = [lvl?.videoCodec, lvl?.audioCodec].filter(Boolean);
+  return parts.length ? ` (${parts.join(' / ')})` : '';
+};
 
 function setMsg(text, isLoading = false) {
   const m = $('#msg');
@@ -166,23 +211,26 @@ function validateStreamUrl(url) {
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, reason: t('errUrl') };
   return { ok: true, url: u.href, protocol: u.protocol };
 }
+function stopActiveTranscode() {
+  if (!activeTranscodeSid) return;
+  const sid = activeTranscodeSid;
+  activeTranscodeSid = null;
+  fetch('/api/transcode/' + encodeURIComponent(sid) + '/stop', { method: 'POST', keepalive: true }).catch(() => {});
+}
 function stop(keepMsg = false) {
   isStopping = true;
   playSeq++;
   playSpeed = 0;
   clearTimeout(timer); timer = null;
   clearTimeout(stallTimer); stallTimer = null;
+  stopActiveTranscode();
   if (hls) {
     try { hls.detachMedia(); } catch {}
     try { hls.destroy(); } catch {}
     hls = null;
   }
   const v = $('#video');
-  if (v) {
-    v.pause();
-    v.removeAttribute('src');
-    v.load();
-  }
+  if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
   $('#live').hidden = true;
   if ($('#unmute')) $('#unmute').hidden = true;
   if (!keepMsg) setMsg('', false);
@@ -214,7 +262,7 @@ function diagMessage(diag, fallback) {
   if (!diag) return fallback;
   const map = {
     cors: t('errCors'), drm: t('errDrm'), denied: t('errDenied'), geo: t('errDenied'),
-    expired: t('errExpired'), format: t('errFormat'), invalid: t('errUrl'), network: t('errNetwork')
+    expired: t('errExpired'), format: diag.reason || t('errFormat'), invalid: t('errUrl'), network: t('errNetwork')
   };
   return map[diag.kind] || diag.reason || fallback;
 }
@@ -230,6 +278,23 @@ async function diagnoseAndFail(seq, fallbackMsg, allowRetry = true) {
     fail(seq, fallbackMsg, allowRetry);
   }
 }
+async function tryTranscodeOrFail(seq, codecReason) {
+  if (seq !== playSeq || !current) return;
+  if (transcodeAttempted) { fail(seq, codecReason, false); return; }
+  transcodeAttempted = true;
+  const ch = current, caps = detectCapabilities();
+  setMsg(t('transcoding'), true);
+  const res = await api('/channels/' + encodeURIComponent(ch.id) + '/resolve', 'POST', {
+    preferTranscode: true, weakNet: caps.isWeakNet
+  }).catch(() => null);
+  if (seq !== playSeq || current?.id !== ch.id) return;
+  if (res?.ok && res.url) {
+    launchMedia(seq, res.url, Boolean(res.isHls), res.sid || null, caps);
+    return;
+  }
+  const msg = res?.reason ? `${codecReason} — ${res.reason}` : codecReason;
+  fail(seq, msg, false);
+}
 async function tryPlay(seq) {
   if (seq !== playSeq || !current) return;
   const v = $('#video');
@@ -242,50 +307,22 @@ async function tryPlay(seq) {
     if (seq !== playSeq || err?.name === 'AbortError') return;
     if (err?.name === 'NotAllowedError') {
       try {
-        v.muted = true;
-        await v.play();
+        v.muted = true; await v.play();
         if (seq !== playSeq) return;
-        updateUnmuteBtn();
-        setMsg(t('mutedNote'), false);
-        return;
+        updateUnmuteBtn(); setMsg(t('mutedNote'), false); return;
       } catch {}
     }
     setMsg(t('tapPlay'), false);
   }
 }
-async function start() {
-  stop();
-  const seq = playSeq, ch = current;
-  if (!ch) return;
-  const checkUrl = validateStreamUrl(ch.url);
-  if (!checkUrl.ok) { setMsg(checkUrl.reason, false); return; }
 
-  let url = checkUrl.url;
-  mediaRecoveries = 0; netRecoveries = 0; lastMediaRecovery = 0;
-  if (isDashUrl(url)) { fail(seq, t('errFormat'), false); return; }
-
-  let useHls = isHlsUrl(url);
-  const needsHttpsResolve = location.protocol === 'https:' && checkUrl.protocol === 'http:';
-  const ambiguousFormat = !useHls && !isNativeMediaUrl(url);
-
-  setMsg(needsHttpsResolve ? t('resolving') : t('loading'), true);
-  armStallWatchdog(seq, 18000);
-
-  if (needsHttpsResolve || ambiguousFormat) {
-    const res = await api('/channels/' + encodeURIComponent(ch.id) + '/resolve', 'POST').catch(() => null);
-    if (seq !== playSeq || current?.id !== ch.id) return;
-    if (!res) { fail(seq, t('errNetwork'), true); return; }
-    if (!res.ok) {
-      const permanent = ['cors', 'drm', 'denied', 'geo', 'expired', 'format', 'invalid'].includes(res.kind);
-      fail(seq, diagMessage(res, t('errNetwork')), !permanent);
-      return;
-    }
-    url = res.url;
-    useHls = Boolean(res.isHls);
-    setMsg(t('loading'), true);
-  }
-
+function launchMedia(seq, url, useHls, sid, caps) {
+  if (seq !== playSeq || !current) return;
+  if (hls) { try { hls.detachMedia(); hls.destroy(); } catch {} hls = null; }
+  activeTranscodeSid = sid || null;
   const v = $('#video');
+  armStallWatchdog(seq, caps.isWeakNet ? 22000 : 16000);
+
   if (useHls) {
     if (window.Hls?.isSupported()) {
       hls = new Hls({
@@ -293,22 +330,45 @@ async function start() {
         enableWorker: true,
         lowLatencyMode: false,
         preferManagedMediaSource: true,
-        maxBufferLength: 20,
-        maxMaxBufferLength: 40,
-        backBufferLength: 15,
-        maxBufferHole: 0.5,
-        nudgeOffset: 0.2,
-        nudgeMaxRetry: 5,
-        manifestLoadingTimeOut: 12000,
+        abrEwmaDefaultEstimate: caps.isWeakNet ? 450000 : 2000000,
+        maxBufferLength: caps.isWeakNet ? 14 : 22,
+        maxMaxBufferLength: caps.isWeakNet ? 26 : 45,
+        backBufferLength: 12,
+        maxBufferHole: 0.6,
+        nudgeOffset: 0.25,
+        nudgeMaxRetry: 6,
+        manifestLoadingTimeOut: 14000,
         manifestLoadingMaxRetry: 2,
-        levelLoadingTimeOut: 12000,
+        levelLoadingTimeOut: 14000,
         levelLoadingMaxRetry: 3,
-        fragLoadingTimeOut: 15000,
-        fragLoadingMaxRetry: 3,
+        fragLoadingTimeOut: caps.isWeakNet ? 20000 : 15000,
+        fragLoadingMaxRetry: 4,
         startLevel: -1
       });
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (seq !== playSeq) return;
+      hls.on(Hls.Events.MANIFEST_PARSED, (e, data) => {
+        if (seq !== playSeq || !hls) return;
+        const lvls = data?.levels || [];
+        if (lvls.length) {
+          const compat = lvls.map((l, i) => ({ l, i })).filter(x => isCompatibleLevel(x.l, caps));
+          if (!compat.length) {
+            tryTranscodeOrFail(seq, t('errFormat') + describeCodecs(lvls[0]));
+            return;
+          }
+          const preferred = compat.filter(x => isAvcAacLevel(x.l));
+          const pool = preferred.length ? preferred : compat;
+          if (caps.isWeakNet) {
+            const low = pool.filter(x => (x.l.height || 0) <= 480);
+            const target = low.length ? low[low.length - 1] : pool[0];
+            hls.autoLevelCapping = target.i;
+            hls.startLevel = target.i;
+          } else if (caps.isAndroid) {
+            const hd = pool.filter(x => (x.l.height || 0) <= 720);
+            if (hd.length) hls.startLevel = hd[hd.length - 1].i;
+            else hls.startLevel = pool[0].i;
+          } else {
+            hls.startLevel = pool[pool.length - 1].i;
+          }
+        }
         tryPlay(seq);
       });
       hls.on(Hls.Events.FRAG_LOADED, () => {
@@ -322,7 +382,20 @@ async function start() {
         if (d.type === Hls.ErrorTypes.KEY_SYSTEM_ERROR || d.details?.startsWith('keySystem')) return fail(seq, t('errDrm'), false);
         if (code === 401 || code === 403 || code === 451) return fail(seq, t('errDenied'), false);
         if (code === 404 || code === 410) return fail(seq, t('errExpired'), false);
-        if (d.details === 'bufferAddCodecError') return fail(seq, t('errFormat'), false);
+
+        if (d.details === 'bufferAddCodecError' || d.details === 'bufferIncompatibleCodecsError') {
+          const curIdx = hls.currentLevel;
+          if (curIdx >= 0) triedBadLevels.add(curIdx);
+          const alt = (hls.levels || []).map((l, i) => ({ l, i }))
+            .filter(x => !triedBadLevels.has(x.i) && isCompatibleLevel(x.l, caps));
+          if (alt.length) {
+            const avc = alt.find(x => isAvcAacLevel(x.l)) || alt[0];
+            hls.nextLevel = avc.i;
+            hls.startLoad();
+            return;
+          }
+          return tryTranscodeOrFail(seq, t('errFormat') + describeCodecs(hls.levels?.[curIdx]));
+        }
 
         if (d.type === Hls.ErrorTypes.NETWORK_ERROR) {
           if (netRecoveries < 1 && d.details !== 'manifestLoadError') {
@@ -333,16 +406,18 @@ async function start() {
         }
         if (d.type === Hls.ErrorTypes.MEDIA_ERROR) {
           const now = Date.now();
-          if (mediaRecoveries < 2 && now - lastMediaRecovery > 1500) {
-            mediaRecoveries++;
-            lastMediaRecovery = now;
-            try {
-              if (mediaRecoveries === 2) hls.swapAudioCodec();
-              hls.recoverMediaError();
-              return;
-            } catch {}
+          if (mediaRecoveries === 0) {
+            mediaRecoveries++; lastMediaRecovery = now;
+            try { hls.recoverMediaError(); return; } catch {}
+          } else if (mediaRecoveries === 1) {
+            mediaRecoveries++; lastMediaRecovery = now;
+            setTimeout(() => {
+              if (seq !== playSeq || !hls) return;
+              try { hls.swapAudioCodec(); hls.recoverMediaError(); } catch {}
+            }, now - lastMediaRecovery < 500 ? 400 : 0);
+            return;
           }
-          return fail(seq, t('errFormat'), false);
+          return tryTranscodeOrFail(seq, t('errFormat') + describeCodecs(hls.levels?.[hls.currentLevel]));
         }
         diagnoseAndFail(seq, t('down'), true);
       });
@@ -350,9 +425,7 @@ async function start() {
       hls.attachMedia(v);
       return;
     }
-    if (supportsNativeHls(v)) {
-      v.src = url; v.load(); tryPlay(seq); return;
-    }
+    if (caps.nativeHls) { v.src = url; v.load(); tryPlay(seq); return; }
     fail(seq, t('errNoHls'), false);
     return;
   }
@@ -360,6 +433,44 @@ async function start() {
   v.src = url;
   v.load();
   tryPlay(seq);
+}
+
+async function start() {
+  stop();
+  const seq = playSeq, ch = current;
+  if (!ch) return;
+  const checkUrl = validateStreamUrl(ch.url);
+  if (!checkUrl.ok) { setMsg(checkUrl.reason, false); return; }
+
+  let url = checkUrl.url;
+  mediaRecoveries = 0; netRecoveries = 0; lastMediaRecovery = 0;
+  transcodeAttempted = false; triedBadLevels = new Set();
+  if (isDashUrl(url)) { fail(seq, t('errFormat') + ' (MPEG-DASH)', false); return; }
+
+  const caps = detectCapabilities();
+  let useHls = isHlsUrl(url);
+  const needsHttpsResolve = location.protocol === 'https:' && checkUrl.protocol === 'http:';
+  const ambiguousFormat = !useHls && !isNativeMediaUrl(url);
+
+  setMsg(needsHttpsResolve ? t('resolving') : t('loading'), true);
+  armStallWatchdog(seq, 18000);
+
+  if (needsHttpsResolve || ambiguousFormat) {
+    const res = await api('/channels/' + encodeURIComponent(ch.id) + '/resolve', 'POST', { weakNet: caps.isWeakNet }).catch(() => null);
+    if (seq !== playSeq || current?.id !== ch.id) return;
+    if (!res) { fail(seq, t('errNetwork'), true); return; }
+    if (!res.ok) {
+      const permanent = ['cors', 'drm', 'denied', 'geo', 'expired', 'format', 'invalid'].includes(res.kind);
+      fail(seq, diagMessage(res, t('errNetwork')), !permanent);
+      return;
+    }
+    url = res.url; useHls = Boolean(res.isHls);
+    setMsg(t('loading'), true);
+    launchMedia(seq, url, useHls, res.sid || null, caps);
+    return;
+  }
+
+  launchMedia(seq, url, useHls, null, caps);
 }
 
 const vid = $('#video');
@@ -392,7 +503,7 @@ vid.onencrypted = () => { if (!isStopping && current) fail(playSeq, t('errDrm'),
 vid.onerror = () => {
   if (isStopping || !current || hls || !vid.getAttribute('src')) return;
   const code = vid.error?.code;
-  if (code === 4 || code === 3) return diagnoseAndFail(playSeq, t('errFormat'), false);
+  if (code === 4 || code === 3) return tryTranscodeOrFail(playSeq, t('errFormat'));
   if (code === 2) return diagnoseAndFail(playSeq, t('errNetwork'), true);
   diagnoseAndFail(playSeq, t('down'), true);
 };
@@ -579,7 +690,6 @@ navigator.connection?.addEventListener('change', network);
 $('#lang').addEventListener('click', () => setTimeout(network));
 setInterval(network, 5000); network();
 
-// Zapping : chaîne précédente / suivante
 $('#close').insertAdjacentHTML('beforebegin', '<button data-step="-1">⏮</button> <button data-step="1">⏭</button> ');
 document.addEventListener('click', e => {
   const step = Number(e.target.closest('[data-step]')?.dataset.step);
@@ -597,7 +707,10 @@ function showPlayer() {
   $('#player').hidden = false; $('#now').textContent = current.name; start(); scrollTo(0, 0);
 }
 const watchId = new URLSearchParams(location.search).get('watch');
-if (watchId) $('#close').addEventListener('click', () => { window.close(); setTimeout(() => location.replace(location.pathname), 300); });
+if (watchId) {
+  window.addEventListener('pagehide', stopActiveTranscode);
+  $('#close').addEventListener('click', () => { stop(); window.close(); setTimeout(() => location.replace(location.pathname), 300); });
+}
 $('#admin').addEventListener('change', e => {
   if (e.target.id === 'plUrl' || e.target.id === 'plFile') { inspectPlaylist(); return; }
   if (e.target.id === 'pickAll') document.querySelectorAll('.pick').forEach(x => { x.checked = e.target.checked && !x.closest('.card').hidden; });
