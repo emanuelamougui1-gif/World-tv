@@ -124,15 +124,15 @@ async function adminView() {
     const importer = `<div class="card"><strong>Importer une playlist M3U / M3U8</strong>
       <input id="plName" placeholder="Nom de la playlist"><input id="plUrl" type="url" placeholder="Lien http ou https de la playlist">
       <input id="plFile" type="file" accept=".m3u,.m3u8">
-      <input id="plActive" type="checkbox" hidden><small>Les chaînes attendent votre autorisation avant publication.</small>
+      <label><input id="plActive" type="checkbox" checked> Publier immédiatement les chaînes importées</label>
       <button data-import="1">Importer</button>
       ${lists.map(p => `<div class="row">${esc(p.name)} (${list.filter(c => c.playlistId === p.id).length}) <button data-delplaylist="${p.id}">Supprimer</button></div>`).join('')}</div>`;
     const explorer = `<div class="card"><strong>Catalogue IPTV-org</strong>
       <input id="catQ" placeholder="Code pays (cm) ou nom"><button data-catalogue="1">Chercher</button><div id="catList"></div></div>`;
     const step = c => c.refused ? 'Refusée' : c.active ? 'Publiée' : !c.url ? 'Sans lien' : 'Désactivée';
     $('#admin').innerHTML = panel + importer + explorer + `<input id="adminQ" type="search" placeholder="Première lettre ou début du nom"><div class="card"><label><input type="checkbox" id="pickAll"> Tout sélectionner (<span id="picked">0</span>)</label><div class="row">${[['on','Activer'],['off','Désactiver'],['check','Vérifier'],['del','Supprimer']].map(([a, l]) => `<button data-bulk="${a}">${l}</button>`).join('')}</div></div><button data-edit="">+ Ajouter une chaîne</button>` + list.map(c => `
-      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source === 'm3u' ? step(c) : c.active && c.proof ? 'Publiée' : !c.proof ? 'En attente d’autorisation' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
-      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active && c.proof ? 'Désactiver' : 'Publier'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
+      <div class="card row"><label><input type="checkbox" class="pick" value="${c.id}"> <strong>${esc(c.name)}</strong></label><small>${c.source === 'm3u' ? step(c) : c.active ? 'Publiée' : 'Désactivée'}, ${t(c.status === 'down' ? 'bad' : c.status)}</small>
+      <div class="row">${[['edit','Modifier'],['check','Vérifier'],['toggle', c.active ? 'Désactiver' : 'Activer'],['del','Supprimer'], ...(c.source === 'm3u' && !c.refused ? [['refuse','Refuser']] : c.refused ? [['reopen','Réexaminer']] : [])].map(([a, l]) => `<button data-${a}="${c.id}">${l}</button>`).join('')}</div></div>`).join('') +
       `<h2>Utilisateurs</h2>` + users.map(u => `<div class="row">${esc(u.email)} ${u.role === 'admin' ? '(admin)' : `<button data-deluser="${u.id}">Supprimer</button>`}</div>`).join('');
     $('#admin').list = list;
   } catch (e) { $('#admin').textContent = e.message; }
@@ -160,12 +160,9 @@ async function adminAction(d) {
     return;
   } else if (d.retain) { await api('/admin/catalogue', 'POST', { tvgId: d.retain }); alert('Chaîne ajoutée avec son lien de flux. Cliquez sur « Activer » dans la liste pour la publier.'); }
   else if (d.toggle) {
-    const c = list.find(x => x.id === d.toggle), body = { active: !(c.active && c.proof) };
-    if (body.active && !c.proof) {
-      body.proof = prompt('Qui a autorisé la diffusion, comment et quand ?');
-      if (!body.proof) return;
-    }
-    await api('/admin/channels/' + c.id, 'PUT', body);
+    const c = list.find(x => x.id === d.toggle);
+    if (!c) return;
+    await api('/admin/channels/' + c.id, 'PUT', { active: !c.active });
   } else if (d.import) {
     const file = $('#plFile').files[0];
     if (file && file.size > 500000) throw new Error('Fichier trop gros (500 Ko maximum).');
